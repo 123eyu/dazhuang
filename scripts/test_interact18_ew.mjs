@@ -14,13 +14,35 @@ let n = 0;
 const ok = (c, m) => { assert.ok(c, m); n++; };
 const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
 
-// fixture 是 kaiwen 个人包数据，不进公开仓库；缺失时跳过（本地有则全跑）
+// fixture 是 kaiwen 个人包数据，不进公开仓库；缺失时回退内置脱敏合成数据，确保公共 CI 仍全量执行回归
 const fixtureUrl = new URL('./fixtures/ew_character_key_fields.json', import.meta.url);
-if (!fs.existsSync(fixtureUrl)) {
-  console.log('skip test_interact18_ew: fixture ew_character_key_fields.json 缺失（个人包数据未入库）');
-  process.exit(0);
+function makeSyntheticEwFixture() {
+  const actions = [
+    { id: '090bc39e', label: '睡觉', category: 'idle', dwell: [10, 20], eyeFixed: false },
+    { id: 'shy', label: '害羞', category: 'idle', dwell: [8, 16], eyeFixed: true },
+    { id: 'scratch', label: '挠头委屈', category: 'idle', dwell: [8, 16], eyeFixed: true },
+    { id: '09f322d8', label: '惊讶', category: 'idle', dwell: [8, 16], eyeFixed: true },
+  ];
+  for (let i = 1; i <= 15; i++) {
+    actions.push({
+      id: `syn_act_${i}`, label: `合成动作${i}`, category: 'idle', dwell: [8, 16], eyeFixed: true,
+    });
+  }
+  return {
+    id: 'ew',
+    name: 'ew-synthetic',
+    defaultAction: '090bc39e',
+    bindings: { hover: 'shy' },
+    defaultLoop: actions.map(a => a.id),
+    actions,
+  };
 }
-const ew = JSON.parse(fs.readFileSync(fixtureUrl, 'utf8'));
+const ew = fs.existsSync(fixtureUrl)
+  ? JSON.parse(fs.readFileSync(fixtureUrl, 'utf8'))
+  : makeSyntheticEwFixture();
+if (!fs.existsSync(fixtureUrl)) {
+  console.log('info test_interact18_ew: 未检测到个人 fixture，使用内置合成数据全量执行回归');
+}
 eq(ew.actions[0].id, '090bc39e', 'ew 第一个表情 id');
 eq(ew.actions[0].label, '睡觉', 'ew 第一个表情是睡觉');
 eq(ew.defaultAction, ew.actions[0].id, 'ew 默认动作即第一个表情');

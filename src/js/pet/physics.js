@@ -1,7 +1,7 @@
 // 拖拽吸附、抛飞物理引擎、屏幕边缘偷看、多实例碰撞与传送演出
 import { bridge } from '../bridge.js';
 import { resolveAssetUrls } from '../character.js';
-import { canvas, engine, IS_MAIN, THROW_MIN, THROW_MAX, GRAVITY, BOUNCE_K, THROW_FRICTION, TUMBLE_HOLD, CLIP_EXPIRE, S, now, clamp, pushWindowRect, log , BODY_X0, BODY_X1, HOLD_RING_LEN, sleep } from './state.js';
+import { canvas, engine, IS_MAIN, THROW_MIN, THROW_MAX, GRAVITY, BOUNCE_K, THROW_FRICTION, TUMBLE_HOLD, CLIP_EXPIRE, S, now, clamp, pushWindowRect, log , BODY_X0, BODY_X1, sleep, syncDockTarget } from './state.js';
 import { updateLayoutMeta, monitorAt, currentScale, headLine, footLine, clampToVisibleMonitors, mySlot, seatAnchorY, seatBottomY } from './geometry.js';
 import { layoutNow, moveWindow } from './seat.js';
 import { closeRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
@@ -11,7 +11,7 @@ import { instCollideEnabled, collideStep } from '../shared/inst_collide.js';
 import { visibleThrowEdges, resolveThrowWallX } from '../shared/throw_wall.js';
 import { visibleOffsets, stepBilliard } from '../shared/billiard.js';
 import { unionBoxes } from '../shared/android_crop.js';
-import { interactPointerDown, interactPointerMove, interactPointerUp, interactCancel, interactSuppressDrag, interactReleaseSuppressDragIfFar } from './interact.js';
+import { interactPointerDown, interactPointerMove, interactPointerUp, interactCancel, interactSuppressDrag, interactReleaseSuppressDragIfFar, interactPressDragThreshold } from './interact.js';
 
 // ---------- 吸附屏幕边缘偷看 ----------
 // 多屏拼接时，相邻两块屏幕之间的公共接缝不是真正的屏幕外边，贴边偷看应避开接缝，
@@ -618,7 +618,7 @@ export function pollDragCursor() {
     if (!S.dragGrab.moved && interactSuppressDrag()
       && !interactReleaseSuppressDragIfFar(dist / Math.max(1, s))) return;
     if (!S.dragGrab.moved) {
-      if (dist < 6 * s) {
+      if (dist < interactPressDragThreshold() * s) {
         S.dragSamples = [{ t, x: cur[0], y: cur[1] }];
         return;
       }
@@ -660,7 +660,7 @@ export function onPointerCancel() {
     cancelHold();
     closeRing();
     S.ringOpening = false;
-    if (S.dragging) { S.dragging = false; S.dragGrab = null; engine.dragging = false; bridge.setDragging(false); }
+    if (S.dragging) { S.dragging = false; S.dragPointerId = null; S.dragSeq++; S.dragGrab = null; S.dragPolling = false; engine.dragging = false; bridge.setDragging(false); }
     return;
   }
   abortDrag();
@@ -715,6 +715,7 @@ export function onPointerUp(e) {
     }
   }
   else if (wasMoved) S.attached = null;
+  syncDockTarget();
   S.snap = null; S.snapRect = null;
   const [vx, vy] = (snapped || !wasMoved) ? [0, 0] : dragVelocity(now());
   S.dragSamples = []; // 松手后清理样本，不留到下一次拖拽（M15）
@@ -810,6 +811,7 @@ export function abortDrag() {
   S.snap = null; S.snapRect = null;
   if (abortedSnap) {
     S.attached = abortedSnap.kind === 'taskbar' ? { kind: 'taskbar' } : { kind: 'window', id: (abortedSnap.rect && abortedSnap.rect.id) || 0 };
+    syncDockTarget();
     S.snapHold = {
       kind: abortedSnap.kind,
       id: (abortedSnap.rect && abortedSnap.rect.id) || 0,
@@ -842,18 +844,10 @@ export function startHold(x, y, sx, sy) {
   S.holdX = x; S.holdY = y;
   S.holdScreenX = Number.isFinite(sx) ? sx : NaN;
   S.holdScreenY = Number.isFinite(sy) ? sy : NaN;
-  if (S.holdRing) {
-    S.holdRing.hidden = false;
-    S.holdRing.style.left = (x - 28) + 'px';
-    S.holdRing.style.top = (y - 28) + 'px';
-    const fg = S.holdRing.querySelector('.fg');
-    if (fg) fg.style.strokeDashoffset = String(HOLD_RING_LEN);
-  }
 }
 
 export function cancelHold() {
   S.holdStartAt = 0;
-  if (S.holdRing) S.holdRing.hidden = true;
 }
 
 let viewW = 0, viewH = 0;

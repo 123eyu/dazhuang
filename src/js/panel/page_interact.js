@@ -133,7 +133,7 @@ export function renderInteract() {
         <div class="hint" style="margin-bottom:8px">每类一行一句，触发时随机抽一句；清空某一类 = 那类只做动作不弹气泡。保存后立即生效不用重启。角色包自带台词时先用角色的，你改过之后以你为准。</div>
         ${INTERACT_LINE_CATS.map(cat => `
         <div style="margin-bottom:10px">
-          <div class="label" style="font-size:13px;font-weight:600">${INTERACT_LINE_LABELS[cat]} <span class="chip">${lineSource(cat)}</span></div>
+          <div class="label" style="font-size:13px;font-weight:600">${INTERACT_LINE_LABELS[cat]} <span class="chip" data-line-src="${cat}">${lineSource(cat)}</span></div>
           <textarea class="input" id="ia-lines-${cat}" data-ia-dep${dep} rows="3" maxlength="1300"
             placeholder="${cat === 'pet' ? '默认不说话，想让他摸头时也开口就写在这里，每行一句' : '每行一句，清空则不弹气泡'}"
             style="width:100%;box-sizing:border-box;margin-top:4px">${esc((eff[cat] || []).join('\n'))}</textarea>
@@ -177,12 +177,12 @@ export function renderInteract() {
           <li><b>戳头</b>：轻点一下头，他会嫌弃地回你一句；戳身体只回「嗯？」不记仇。</li>
           <li><b>按压</b>：按住头不动约 ${cc.pressDur} 秒，他会抗议头要扁了。${mob
             ? '手机上按住头是按压互动，按住身体约 0.8 秒打开设置面板，两者不冲突。'
-            : '桌面按住头不展开圆环菜单，按住身体照旧呼出圆环；按住 3 秒打开设置不变。'}</li>
+            : '桌面按住头不展开圆环菜单，按住身体约 0.35 秒呼出圆环（需先开启圆环）。'}</li>
           <li><b>摸头</b>：在头上小幅来回蹭${mob ? '' : '（不用按下，鼠标在头上往复划过也算）'}，他会害羞冒爱心，还能消掉连戳攒的怒气，哭的时候摸摸能提前哄好。</li>
           <li><b>连戳升级</b>：2.5 秒内连戳到 ${cc.warnAt} 次先警告，到 ${cc.cryAt} 次就哭约 4 秒；间隔太久怒气清零重计。</li>
           <li><b>头部识别</b>：按当前动作的眼睛位置认头，侧卧、抱腿、被拎起、翻滚时头在哪戳哪都算，不用非得戳画面上方。</li>
           <li><b>不打扰</b>：提醒举牌、打字、听歌、拖拽抛飞、贴边偷看、隐藏时互动自动让路；额外的大壮不响应戳头互动，只有本体跟你玩。</li>
-          <li><b>多只大壮</b>：同屏多只时，右键、按住身体呼出圆环、长按开设置点任意一只都可以，菜单作用于全局设置；各只的动作与皮肤尽量不重复。</li>
+          <li><b>多只大壮</b>：同屏多只时，右键或按住身体呼出圆环点任意一只都可以，菜单作用于全局设置；各只的动作与皮肤尽量不重复。</li>
           <li><b>互动统计</b>：今日陪伴、敲键与摸头次数在本页顶部查看。</li>
           <li><b>特效触发</b>：角色助手「特效」页每个特效可选常开一直显示，或摸头/戳头/连戳警告/哭/点击/落地/拖拽/提醒/犯困/听歌/打字时才显示（青筋默认警告时、脸红默认摸头时、雪花默认常开）。本页开关管全局启用，关掉后对应特效不播、打开恢复，选区触发配置不丢。</li>
         </ul>`,
@@ -255,37 +255,65 @@ export function renderInteract() {
           scheduleSave();
         });
       });
+      const refreshLineChips = () => {
+        for (const cat of INTERACT_LINE_CATS) {
+          const chip = scope.querySelector(`[data-line-src="${cat}"]`);
+          if (chip) chip.textContent = lineSource(cat);
+        }
+      };
+      const syncThresholdInputs = () => {
+        PS.cfg.pet.interact = normalizeInteractConfig(cfg());
+        const n = cfg();
+        const warn = scope.querySelector('#ia-warn');
+        const cry = scope.querySelector('#ia-cry');
+        const press = scope.querySelector('#ia-press');
+        if (warn) warn.value = String(n.warnAt);
+        if (cry) cry.value = String(n.cryAt);
+        if (press) press.value = String(n.pressDur);
+      };
       const bindNum = (id, apply) => {
         const el = scope.querySelector('#' + id);
         if (!el) return;
+        // 输入过程中不回写 el.value（避免输 12 时首字 1 被钳成 2、输 0.5 时 0 被钳成 0.3）；失焦/回车再规范化回写
         el.addEventListener('input', () => {
-          apply(el.value);
-          PS.cfg.pet.interact = normalizeInteractConfig(cfg());
-          const n = cfg();
-          const warn = scope.querySelector('#ia-warn');
-          const cry = scope.querySelector('#ia-cry');
-          const press = scope.querySelector('#ia-press');
-          if (warn) warn.value = String(n.warnAt);
-          if (cry) cry.value = String(n.cryAt);
-          if (press) press.value = String(n.pressDur);
+          const raw = el.value.trim();
+          if (!raw) return;
+          const v = Number(raw);
+          if (!Number.isFinite(v)) return;
+          apply(v);
+          scheduleSave();
+        });
+        el.addEventListener('change', () => {
+          const raw = el.value.trim();
+          const v = Number(raw);
+          if (raw && Number.isFinite(v)) apply(v);
+          syncThresholdInputs();
           scheduleSave();
         });
       };
-      bindNum('ia-warn', v => { cfg().warnAt = Number(v); });
-      bindNum('ia-cry', v => { cfg().cryAt = Number(v); });
-      bindNum('ia-press', v => { cfg().pressDur = Number(v); });
+      bindNum('ia-warn', v => { cfg().warnAt = v; });
+      bindNum('ia-cry', v => { cfg().cryAt = v; });
+      bindNum('ia-press', v => { cfg().pressDur = v; });
 
       const saveBtn = scope.querySelector('#ia-lines-save');
       if (saveBtn) {
         saveBtn.addEventListener('click', () => {
-          const lines = {};
+          const prevEff = effectiveInteractLines(cfg().lines, PS.activeChar && PS.activeChar.interactLines);
+          const nextLines = { ...cfg().lines };
           for (const cat of INTERACT_LINE_CATS) {
             const ta = scope.querySelector('#ia-lines-' + cat);
-            lines[cat] = normalizeLineList(ta ? ta.value : '');
-            if (ta) ta.value = lines[cat].join('\n');
+            const normalized = normalizeLineList(ta ? ta.value : '');
+            if (ta) ta.value = normalized.join('\n');
+            const prevNorm = prevEff[cat] || [];
+            const changed = normalized.length !== prevNorm.length
+              || normalized.some((line, i) => line !== prevNorm[i]);
+            // 只将真正改动过的分类写入用户覆盖，未改分类继续跟随角色包/全局默认
+            if (changed) nextLines[cat] = normalized;
           }
-          cfg().lines = lines;
-          saveNow().then(() => toast('互动台词已保存，立即生效'));
+          cfg().lines = nextLines;
+          refreshLineChips();
+          saveBtn.disabled = true;
+          saveNow().then(() => toast('互动台词已保存，立即生效')).finally(() => { saveBtn.disabled = false; });
         });
       }
       const resetBtn = scope.querySelector('#ia-lines-reset');
@@ -297,7 +325,9 @@ export function renderInteract() {
             const ta = scope.querySelector('#ia-lines-' + cat);
             if (ta) ta.value = (eff[cat] || []).join('\n');
           }
-          saveNow().then(() => toast('已恢复默认台词（角色包自带时用角色的）'));
+          refreshLineChips();
+          resetBtn.disabled = true;
+          saveNow().then(() => toast('已恢复默认台词（角色包自带时用角色的）')).finally(() => { resetBtn.disabled = false; });
         });
       }
       for (const slot of INTERACT_ACTION_SLOTS) {

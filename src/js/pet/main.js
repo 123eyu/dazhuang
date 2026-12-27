@@ -2,13 +2,13 @@
 import { bridge } from '../bridge.js';
 import { loadConfig, serializeConfig, getActiveCharState, setActiveCharState, todayStr, DEFAULT_SKIN, SCALE_MIN, SCALE_MAX, SIZE_MIN, SIZE_MAX, DEFAULT_SIZE, effectiveScaleBoundsForMetrics, resolveCharEffectiveMetrics } from '../config.js';
 import { BUILTIN_DAZHUANG, isTriggerAction } from '../character.js';
-import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, HOLD_DUR, HOLD_RING_LEN, RING_DELAY, sleep, isRectBusy } from './state.js';
+import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget } from './state.js';
 import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorOverlap, headLine, footLine, petReachable, defaultSeat, mySlot, recallPet, seatBottomY, applyResizeKeepAnchor, rollDailyStatsIfNeeded, clampToVisibleMonitors } from './geometry.js';
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
-import { openRing, closeRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
+import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
 import { exitPeek, maybeSnapEdge, updatePeek, onFolderNew, onSummon, updateCollide, onPointerDown, onPointerMove, pollDragCursor, onPointerUp, onPointerCancel, abortDrag, cancelHold, watchViewport, updatePhysics } from './physics.js';
 import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind } from './reactions.js';
-import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg } from './interact.js';
+import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg, isInteractPausingSwitch } from './interact.js';
 import { applyReminderOps } from '../shared/save_merge.js';
 import { pickDistinct } from '../shared/inst_dedup.js';
 import { applyInstCollidePatch } from '../shared/inst_collide.js';
@@ -249,7 +249,6 @@ export async function boot() {
   }
   // 先绑事件/注册热键/启动 tick 再 show：旧顺序 show 在 bindEvents 前，
   // 窗口已可见但点不动、热键未注册（M9）
-  S.holdRing = document.getElementById('hold-ring');
   bindEvents();
   watchViewport();
   if (IS_MAIN) {
@@ -370,6 +369,21 @@ function waitViewportMatch(targetCssW, targetCssH, sizeChanged, timeoutMs = 140)
 }
 
 export async function applyConfig(cfg, initial) {
+  const prevCharSpec = S.charSpec;
+  const prevCfg = S.cfg;
+  const prevDwellUntil = engine.dwellUntil;
+  const prevLoopState = {
+    loop: Array.isArray(engine.loopOrder) ? engine.loopOrder.slice() : [],
+    order: Array.isArray(engine.actionOrder) ? engine.actionOrder.slice() : [],
+    seq: !!engine.seqMode,
+    dur: engine.actionDurOverrides ? { ...engine.actionDurOverrides } : {},
+    dwell: engine.actionDwellOverrides ? { ...engine.actionDwellOverrides } : {},
+    weight: engine.actionWeightOverrides ? { ...engine.actionWeightOverrides } : {},
+    switchMin: engine.globalSwitchMin,
+    switchMax: engine.globalSwitchMax,
+    frameSpeed: engine.frameSpeed,
+    signPhrases: Array.isArray(engine.signPhrases) ? engine.signPhrases.slice() : [],
+  };
   const pet = cfg.pet;
   const charSpec = registry.get(pet.character || 'dazhuang');
   S.charSpec = charSpec;
@@ -499,6 +513,21 @@ export async function applyConfig(cfg, initial) {
     } catch (err) {
       log('reloadCharacter failed: ' + (err && (err.stack || err.message || err)));
       if (!firstLoad && engine.actionFrames.size > 0) {
+        if (prevCharSpec) S.charSpec = prevCharSpec;
+        if (prevCfg) S.cfg = prevCfg;
+        engine.setLoop(prevLoopState.loop, prevLoopState.order, prevLoopState.seq, {
+          dur: prevLoopState.dur,
+          dwell: prevLoopState.dwell,
+          weight: prevLoopState.weight,
+          switchMin: prevLoopState.switchMin,
+          switchMax: prevLoopState.switchMax,
+          frameSpeed: prevLoopState.frameSpeed,
+          signPhrases: prevLoopState.signPhrases,
+        });
+        const tFb = now();
+        engine.dwellUntil = (Number.isFinite(prevDwellUntil) && prevDwellUntil < tFb + 3600)
+          ? Math.max(tFb + 2.0, prevDwellUntil)
+          : tFb + 2.5;
         engine.setOSD('info', '热更新加载失败，已保留当前形象', 0, 2.5);
       } else if (charSpec.id !== 'dazhuang') {
         try {
@@ -627,6 +656,7 @@ export async function applyConfig(cfg, initial) {
     if (snapEdgeChanged && !snapEdgeOn && S.peek) exitPeek(true);
     else if (snapEdgeChanged && snapEdgeOn && !S.peek && !S.dragging && !S.phys && !firstLoad) maybeSnapEdge(true);
   }
+  syncDockTarget();
 
   // 改设置（大小/锚点/吸附等）后立即按边界钳制当前位置，不等重启/拖拽
   if (!firstLoad && S.ready && bridge.isDesktop() && !S.dragging && !S.phys
@@ -1247,6 +1277,12 @@ export async function onPanelCmd(p) {
           bridge.setInstances(patch.pet.instances || 0).catch(() => 0);
         }
         await persist();
+        if (petChanged('follow') && S.cfg.pet.follow && bridge.isDesktop()) {
+          S._dockSent = -1;
+          syncDockTarget();
+          // 设置面板在前台时 request_seat() 会将自身过滤成任务栏；留待用户切到目标窗口再吸附
+          if (!S.panelOpen && !S.dragging && !S.phys && !S.snapHold) bridge.requestSeat();
+        }
       } finally {
         bridge.emit('panel-cmd', { cmd: 'applied', reqId: p.reqId || '' });
       }
@@ -1434,7 +1470,15 @@ export function tickInner(tIn) {
       engine.setAction(pickUserLoopAction(S.dragPrev), t, { dwell: 2.5, dur: 0 });
     }
   }
-  if (!busy && t >= engine.dwellUntil && !S.musicOn) {
+  const prevTickAt = Number.isFinite(S._lastTickAt) ? S._lastTickAt : t;
+  const tickDt = Math.max(0, Math.min(1.0, t - prevTickAt));
+  S._lastTickAt = t;
+  const interactPaused = isInteractPausingSwitch(t);
+  if (interactPaused && S.ready && !S.hidden && !S.autoHidden && !S.reloading
+    && Number.isFinite(engine.dwellUntil) && engine.dwellUntil < 1e8) {
+    engine.dwellUntil += tickDt;
+  }
+  if (!busy && !interactPaused && t >= engine.dwellUntil && !S.musicOn) {
     if (S.typingActive && typingAct && engine.act === typingAct && t < S.typingUntil) engine.dwellUntil = S.typingUntil + 0.1;
     else if (S.shyActive && hoverAct && engine.act === hoverAct && t < S.shyUntil) engine.dwellUntil = S.shyUntil + 0.1;
     else engine.setAction(pickUserLoopAction(), t, {});
@@ -1553,32 +1597,34 @@ export function tickInner(tIn) {
     }
   }
   if (S.holdStartAt) {
-    const el = t - S.holdStartAt;
-    const p = Math.min(1, el / HOLD_DUR);
-    if (S.holdRing) {
-      const fg = S.holdRing.querySelector('.fg');
-      if (fg) fg.style.strokeDashoffset = String(HOLD_RING_LEN * (1 - p));
-    }
-    // 按住 0.35 秒且没怎么移动 → 展开圆环快捷菜单（3 秒长按开面板保持不变）
-    // 头部按下优先给按压互动，不展开圆环；身体按下照旧
-    if (!S.ring && !S._ringTried && el >= RING_DELAY && !(S.dragGrab && S.dragGrab.moved)
-      && !interactHeadPress()
-      && bridge.isDesktop() && S.cfg.pet.ring_menu) {
-      S._ringTried = true;
-      bridge.cursorPos().then(cur => {
-        if (cur && S.holdStartAt && !S.ring && S.dragging) openRing(cur[0], cur[1]);
-      }).catch(() => {});
-    }
-    if (p >= 1) {
-      const grab = S.dragGrab;
+    // 头部按压互动进行中取消圆环计时，避免与按压冲突
+    if (interactHeadPress() && S.cfg && S.cfg.pet && S.cfg.pet.interact
+      && S.cfg.pet.interact.enabled !== 0 && S.cfg.pet.interact.press !== 0) {
       cancelHold();
-      if (S.ring) closeRing();
-      if (grab && !grab.moved && Number.isFinite(grab.startX) && Number.isFinite(grab.startY)) {
-        moveWindow(grab.startX, grab.startY);
+    } else {
+      const el = t - S.holdStartAt;
+      // 桌面端：按住身体 0.35 秒且没怎么移动 → 展开圆环快捷菜单（已取消桌面 3 秒长按打开设置）
+      // 头部按下优先给按压互动，不展开圆环；身体按下照旧
+      if (!S.ring && !S._ringTried && el >= RING_DELAY && !(S.dragGrab && S.dragGrab.moved)
+        && !interactHeadPress()
+        && bridge.isDesktop() && S.cfg.pet.ring_menu) {
+        S._ringTried = true;
+        bridge.cursorPos().then(cur => {
+          if (cur && S.holdStartAt && !S.ring && S.dragging) openRing(cur[0], cur[1]);
+        }).catch(() => {});
       }
-      abortDrag();
-      // 安卓「长按面板」开关即 right_click，关掉长按不开面板；桌面长按开面板不受右键开关影响
-      if (bridge.isDesktop() || S.cfg.pet.right_click) bridge.openPanel('look');
+      // 安卓端：按住身体约 0.8 秒（开启「长按面板」时）打开设置面板；头部按下优先给按压互动
+      if (bridge.isAndroid() && S.cfg && S.cfg.pet && S.cfg.pet.right_click
+        && el >= ANDROID_HOLD_OPEN_DUR && !(S.dragGrab && S.dragGrab.moved)
+        && !interactHeadPress()) {
+        const grab = S.dragGrab;
+        cancelHold();
+        if (grab && !grab.moved && Number.isFinite(grab.startX) && Number.isFinite(grab.startY)) {
+          moveWindow(grab.startX, grab.startY);
+        }
+        abortDrag();
+        bridge.openPanel('look');
+      }
     }
   }
   if (S.musicOn && t - S.audioAt > AUDIO_LOST) stopMusic(t);

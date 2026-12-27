@@ -10,7 +10,7 @@ const kt = readFileSync(new URL('../android/app/src/main/java/com/dazhuang/pet/P
 assert.ok(kt.includes('setHiddenApiExemptions'), 'missing hidden api exemption');
 assert.ok(kt.includes('Landroid/view/ViewTreeObserver"') && !kt.includes('Landroid/view/ViewTreeObserver;"'),
   'exemption must cover ViewTreeObserver nested classes (no trailing semicolon)');
-assert.ok(kt.includes('arrayOf("Landroid/view/ViewTreeObserver", "L")'), 'exemption must cover nested hidden APIs');
+assert.ok(kt.includes('arrayOf("Landroid/view/ViewTreeObserver")') && !kt.includes('"Landroid/view/ViewTreeObserver", "L"'), 'exemption must stay scoped to ViewTreeObserver without global L');
 assert.ok(kt.indexOf('exemptHiddenApi()') < kt.indexOf('addOnComputeInternalInsetsListener'),
   'exemption must run before listener registration');
 

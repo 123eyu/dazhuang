@@ -178,12 +178,18 @@ pub fn lbutton_down() -> bool {
 pub fn set_fx_hwnd(_hwnd: isize) {}
 pub fn set_sock_hwnd(_hwnd: isize) {}
 pub fn set_shot_hwnd(_hwnd: isize) {}
+pub fn apply_shot_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
 pub fn bring_topmost_no_activate(_hwnd: isize) {}
 pub fn show_window_no_activate(_hwnd: isize, _topmost: bool, _click_through: bool) {}
 pub fn refresh_window_frame(_hwnd: isize) {}
 pub fn set_pin_topmost(_on: bool) {}
 pub fn set_pet_visible(_visible: bool) {}
+pub fn set_pet_dragging(_hwnd: isize, _on: bool) {}
+pub fn set_fullscreen(_on: bool) {}
+pub fn set_dock_target(_pet_hwnd: isize, _target_hwnd: isize) {}
+pub fn clear_dock_targets() {}
 pub fn force_pin_topmost(_hwnd: isize) {}
+pub fn demote_from_topmost(_hwnd: isize) {}
 pub fn rbutton_down() -> bool { false }
 pub fn bring_window_to_front(_hwnd: isize) {}
 pub fn register_pet_hwnd(_hwnd: isize) {}

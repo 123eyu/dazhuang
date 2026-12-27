@@ -1,4 +1,5 @@
 // 平台桥：桌面端走 Tauri 命令，安卓走原生悬浮窗桥，浏览器用于开发预览
+import { isRemoteProxyUrl } from './shared/remote_import.js';
 const TAURI = window.__TAURI__;
 // 惰性计算：原生 JS bridge 可能在 WebView 就绪后才注入，
 // 如果模块加载时 PetBridge 还没注入（例如面板动态加载、
@@ -306,6 +307,11 @@ export const bridge = {
     try { await TAURI.core.invoke('set_taskbar_guard', { on: !!on }); } catch (e) { /* 忽略 */ }
   },
 
+  async setDockTarget(hwnd) {
+    if (!hasTauri) return;
+    try { await TAURI.core.invoke('set_dock_target', { hwnd: Number(hwnd) || 0 }); } catch (e) { /* 忽略 */ }
+  },
+
   // ---------- 多只大壮 ----------
   async instReport(x, y, w, h, vx, vy) {
     if (!hasTauri) return;
@@ -609,17 +615,50 @@ export const bridge = {
   },
 
   async saveCharacterAsset(charId, relPath, bytes, emitEvent = true) {
-    if (hasAndroid && window.PetBridge && window.PetBridge.saveCharacterAsset) {
+    if (hasAndroid && window.PetBridge && (window.PetBridge.saveCharacterAssetBegin || window.PetBridge.saveCharacterAsset)) {
+      const MAX_ANDROID_ASSET_BYTES = 16 * 1024 * 1024;
+      const CHUNK_BYTES = 384 * 1024; // 3 的倍数，避免分片 base64 出现中间 '=' 填充
+      const SUB_SLICE = 0x2000;
       const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      let bin = '';
-      const CHUNK = 0x8000;
-      for (let i = 0; i < buf.length; i += CHUNK) {
-        bin += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
+      if (!buf.byteLength) throw new Error('素材内容为空');
+      if (buf.byteLength > MAX_ANDROID_ASSET_BYTES) {
+        throw new Error('素材过大（安卓端上限 16MB），请压缩后或改用 ZIP 导入');
       }
-      const res = JSON.parse(window.PetBridge.saveCharacterAsset(
-        String(charId || ''), String(relPath || ''), btoa(bin)) || '{}');
-      if (res && res.__error) throw new Error(res.__error);
-      return res;
+      const encodeB64 = view => {
+        let bin = '';
+        for (let i = 0; i < view.length; i += SUB_SLICE) {
+          bin += String.fromCharCode.apply(null, view.subarray(i, i + SUB_SLICE));
+        }
+        return btoa(bin);
+      };
+      const cid = String(charId || '');
+      const rel = String(relPath || '');
+      const parseRes = raw => {
+        const res = JSON.parse(raw || '{}');
+        if (res && res.__error) throw new Error(res.__error);
+        return res;
+      };
+      if (window.PetBridge.saveCharacterAssetBegin
+          && window.PetBridge.saveCharacterAssetChunk
+          && window.PetBridge.saveCharacterAssetCommit) {
+        parseRes(window.PetBridge.saveCharacterAssetBegin(cid, rel));
+        try {
+          for (let offset = 0; offset < buf.byteLength; offset += CHUNK_BYTES) {
+            const chunk = buf.subarray(offset, Math.min(offset + CHUNK_BYTES, buf.byteLength));
+            parseRes(window.PetBridge.saveCharacterAssetChunk(cid, rel, encodeB64(chunk)));
+            if (offset + CHUNK_BYTES < buf.byteLength) {
+              await new Promise(resolve => setTimeout(resolve, 0));
+            }
+          }
+          return parseRes(window.PetBridge.saveCharacterAssetCommit(cid, rel));
+        } catch (err) {
+          if (window.PetBridge.saveCharacterAssetAbort) {
+            try { window.PetBridge.saveCharacterAssetAbort(cid, rel); } catch (_) { /* 清理失败忽略 */ }
+          }
+          throw err;
+        }
+      }
+      return parseRes(window.PetBridge.saveCharacterAsset(cid, rel, encodeB64(buf)));
     }
     if (hasTauri) {
       const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -717,6 +756,71 @@ export const bridge = {
     if (hasAndroid && window.PetBridge.quit) return window.PetBridge.quit();
   },
 
+  async proxyFetch(url, { maxBytes = 64 * 1024 * 1024, timeoutMs = 30000 } = {}) {
+    const clean = String(url || '').trim();
+    const mkErrResp = status => ({
+      ok: false,
+      status,
+      headers: { get: () => null },
+      body: null,
+      async arrayBuffer() { return new ArrayBuffer(0); }
+    });
+    const mkOkResp = bytes => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: null,
+      async arrayBuffer() {
+        return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : bytes.slice().buffer;
+      }
+    });
+    if (hasTauri) {
+      try {
+        const res = await TAURI.core.invoke('proxy_fetch', {
+          url: clean,
+          maxBytes: Math.min(256 * 1024 * 1024, Math.max(1, Math.round(maxBytes))),
+          timeoutMs: Math.min(120000, Math.max(1000, Math.round(timeoutMs)))
+        });
+        const bytes = res instanceof Uint8Array
+          ? res
+          : (res instanceof ArrayBuffer ? new Uint8Array(res) : new Uint8Array(res || []));
+        return mkOkResp(bytes);
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        const m = msg.match(/^HTTP (\d{3})$/);
+        if (m) return mkErrResp(Number(m[1]));
+        throw err;
+      }
+    }
+    if (hasAndroid && window.PetBridge && window.PetBridge.proxyFetch && maxBytes <= 16 * 1024 * 1024) {
+      try {
+        const cap = Math.min(16 * 1024 * 1024, Math.max(1, Math.round(maxBytes)));
+        const tmo = Math.min(120000, Math.max(1000, Math.round(timeoutMs)));
+        const res = await runAndroidAsync(cbId => window.PetBridge.proxyFetch(clean, cap, tmo, cbId), tmo + 5000);
+        const bin = atob((res && res.b64) || '');
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return mkOkResp(bytes);
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        const m = msg.match(/^HTTP (\d{3})$/);
+        if (m) return mkErrResp(Number(m[1]));
+        throw err;
+      }
+    }
+    return fetch(clean);
+  },
+
+  fetchWithProxy(url, opts = {}) {
+    const clean = String(url || '').trim();
+    if (isRemoteProxyUrl(clean) && (hasTauri || (hasAndroid && window.PetBridge && window.PetBridge.proxyFetch))) {
+      return this.proxyFetch(clean, opts);
+    }
+    return fetch(clean, opts);
+  },
+
   version() {
     return (this.info && this.info.version) || 'preview';
   },
@@ -724,3 +828,13 @@ export const bridge = {
   isDesktop() { return this.platform === 'desktop'; },
   isAndroid() { return this.platform === 'android'; }
 };
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.__deskboyProxyFetch = (url, opts) => {
+    if (isRemoteProxyUrl(url)
+      && (hasTauri || (hasAndroid && window.PetBridge && window.PetBridge.proxyFetch))) {
+      return bridge.proxyFetch(url, opts);
+    }
+    return null;
+  };
+}

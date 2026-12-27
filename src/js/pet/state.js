@@ -27,7 +27,7 @@ export const AUDIO_LOST = 2.5;
 export const SLIDE_DUR = 0.34;
 export const BODY_X0 = 0.16, BODY_X1 = 0.84;
 export const CLAMP_FRAC = 0.75;
-export const HOLD_DUR = 3.0, HOLD_RING_LEN = 138.23;
+export const ANDROID_HOLD_OPEN_DUR = 0.8;
 export const RING_DELAY = 0.35;
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const isRectBusy = () => !!(rectInFlight || rectPending);
@@ -51,7 +51,7 @@ export const S = {
   lastRenderAt: 0, saveAt: 0, dirty: false,
   panelOpen: false, volAt: 0, lastVolume: null,
   fullscreen: false,
-  holdStartAt: 0, holdX: 0, holdY: 0, holdRing: null, lastPtrAt: 0,
+  holdStartAt: 0, holdX: 0, holdY: 0, lastPtrAt: 0,
   hoverPreview: null, // 动作界面划过预览: {restore, remain} 移开恢复原动作
   previewUntil: 0,
   lastTapAt: 0,
@@ -74,6 +74,17 @@ export const S = {
 export const wall = () => Date.now() / 1000;
 export const now = () => performance.now() / 1000;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+export function syncDockTarget() {
+  if (!bridge.isDesktop()) return;
+  const follow = !!(S.cfg && S.cfg.pet && S.cfg.pet.follow);
+  const id = (follow && S.attached && S.attached.kind === 'window' && Number(S.attached.id) > 0)
+    ? (Number(S.attached.id) || 0)
+    : 0;
+  if (S._dockSent === id) return;
+  S._dockSent = id;
+  bridge.setDockTarget(id);
+}
 
 let rectPending = null;
 let rectInFlight = false;

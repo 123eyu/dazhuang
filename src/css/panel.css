@@ -403,6 +403,7 @@ body.panel-page {
 .proxy-input { width: 230px; max-width: 100%; text-align: left; text-align-last: left; }
 textarea.input {
   text-align: left;
+  text-align-last: left;
   resize: vertical;
   min-height: 66px;
   line-height: 1.55;
@@ -707,6 +708,7 @@ dialog.modal-dialog::backdrop {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  align-items: end;
 }
 
 .form-field {
@@ -821,6 +823,25 @@ body.panel-page .toast { bottom: 54px; }
   align-items: center;
   gap: 6px;
   border-top: 1px solid rgba(var(--line), 0.9);
+}
+
+.footer-cal-btn {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--ink-2));
+  font-family: inherit;
+  font-weight: 400;
+  line-height: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.footer-cal-btn:hover,
+.footer-cal-btn:focus-visible {
+  background: rgba(var(--brand), 0.12);
+  color: rgb(var(--brand-3));
+  font-weight: 600;
 }
 
 .btn-row {

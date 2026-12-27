@@ -14,13 +14,87 @@ const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
 const deep = (a, b, m) => { assert.deepStrictEqual(a, b, m); n++; };
 const clone = v => JSON.parse(JSON.stringify(v));
 
-// fixture 是 kaiwen 个人包数据，不进公开仓库；缺失时跳过（本地有则全跑）
+// fixture 是 kaiwen 个人包数据，不进公开仓库；缺失时回退内置脱敏合成数据，确保公共 CI 仍全量执行回归
 const fixtureUrl = new URL('./fixtures/ew_actions_full.json', import.meta.url);
-if (!fs.existsSync(fixtureUrl)) {
-  console.log('skip test_interact19_action_sync: fixture ew_actions_full.json 缺失（个人包数据未入库）');
-  process.exit(0);
+function makeSyntheticEwActionsFixture() {
+  return {
+    canvas: { W: 600, H: 712 },
+    variants: [{ id: 'default', name: '默认', dir: '' }],
+    bindings: { default: 'huglegs', remindThrow: 'sock' },
+    actions: [
+      {
+        id: 'huglegs',
+        label: '委屈抱腿',
+        category: 'idle',
+        playback: 'loop',
+        frameDur: 0.24,
+        dwell: [8, 18],
+        userEdited: true,
+        effects: {},
+        frames: [{ file: 'huglegs.webp', ax: 214, ay: 470, s: 1, refSize: [426, 525] }],
+        blink: { mode: 'auto', eyeFixed: [[100, 120, 140, 150], [180, 120, 220, 150]] },
+        skinOverrides: {
+          default: {
+            ax: 228,
+            ay: 407,
+            s: 1.07,
+            blink: { mode: 'auto', eyeFixed: [[110, 115, 148, 145], [188, 115, 226, 145]] },
+            microMotion: { enabled: true, regions: [{ mode: 'breath', amp: 4, period: 3.2, box: [0.2, 0.3, 0.8, 0.7] }] },
+          },
+        },
+      },
+      {
+        id: 'hp',
+        label: '多帧测试',
+        category: 'idle',
+        playback: 'loop',
+        frameDur: 0.18,
+        dwell: [6, 14],
+        effects: {},
+        frames: [
+          { file: 'hp_0.webp', ax: 200, ay: 450, s: 1, refSize: [400, 500] },
+          { file: 'hp_1.webp', ax: 202, ay: 452, s: 1, refSize: [400, 500] },
+        ],
+        blink: { mode: 'none' },
+        skinOverrides: {
+          default: {
+            ax: 210,
+            ay: 420,
+            frames: [
+              { ax: 210, ay: 420, s: 1.02 },
+              { ax: 212, ay: 422, s: 1.02 },
+            ],
+          },
+        },
+      },
+      {
+        id: 'sock',
+        label: '扔袜子',
+        category: 'oneshot',
+        playback: 'loop',
+        frameDur: 0.16,
+        dwell: [6, 12],
+        effects: {},
+        projectile: { file: 'sock_fly.webp', launchFrame: 0, origin: [0.3, 0.3] },
+        frames: [{ file: 'sock_0.webp', ax: 205, ay: 460, s: 1, refSize: [410, 510] }],
+        blink: { mode: 'none' },
+        skinOverrides: {
+          default: {
+            ax: 213,
+            ay: 410,
+            s: 1.05,
+          },
+        },
+      },
+    ],
+  };
 }
-const ew = JSON.parse(fs.readFileSync(fixtureUrl, 'utf8'));
+const ew = fs.existsSync(fixtureUrl)
+  ? JSON.parse(fs.readFileSync(fixtureUrl, 'utf8'))
+  : makeSyntheticEwActionsFixture();
+if (!fs.existsSync(fixtureUrl)) {
+  console.log('info test_interact19_action_sync: 未检测到个人 fixture，使用内置合成数据全量执行回归');
+}
 const hug = ew.actions.find(a => a.id === 'huglegs');
 eq(hug.frames[0].ax, 214, 'ew huglegs 基础帧 ax');
 eq(hug.skinOverrides.default.ax, 228, 'ew huglegs 角色助手锚点 ax');

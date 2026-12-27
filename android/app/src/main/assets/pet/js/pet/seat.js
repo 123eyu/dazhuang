@@ -1,7 +1,7 @@
 // 桌宠窗口定位、任务栏/窗口吸附落座、多实例状态上报与隐藏控制
 import { bridge } from '../bridge.js';
 import { SCALE_MIN, SCALE_MAX } from '../config.js';
-import { canvas, engine, INST, IS_MAIN, HOVER_DELAY, SHY_HOLD, SLIDE_DUR, S, now, clamp, pushWindowRect } from './state.js';
+import { canvas, engine, INST, IS_MAIN, HOVER_DELAY, SHY_HOLD, SLIDE_DUR, S, now, clamp, pushWindowRect, syncDockTarget } from './state.js';
 import { monitorAt, headLine, seatAnchorY, seatBottomY, clampToVisibleMonitors } from './geometry.js';
 import { isLoopAction, refreshLayoutNow, stopLayoutPoll, wakeTick } from './main.js';
 
@@ -117,7 +117,7 @@ export function onSeat(rect) {
 export function applySeat() {
   const rect = S.seat;
   if (!S.seatDirty || !rect || !S.ready || !S.cfg) return;
-  if (S.reloading || S.dragging || S.phys || S.remind || S.panelOpen || S.slide) return; // 重载或滑行中保留dirty，落定后主循环补
+  if (S.reloading || S.dragging || S.phys || S.remind || (bridge.isAndroid() && S.panelOpen) || S.slide) return; // 桌面不因面板打开冻结吸附（由 followPausedUntil 短暂缓冲）；安卓停靠期间保留dirty
   if (!S.cfg.pet.follow) { S.seatDirty = false; return; } // 关着吸附就别攒着，免得日后打开时按过期位置跳
   if (S.peek) return; // 贴边偷看中不被吸附拉走；退出偷看后保留的dirty再补上
   if (now() < S.followPausedUntil) return;
@@ -193,6 +193,7 @@ export function applySeat() {
   S.skipNextSeatFall = false;
   // 头顶放不下而落回任务栏时不能记成「坐在窗口上」，否则后续跟随位移判定全错
   S.attached = seatedWindow ? { kind: 'window', id: rect.id || 0 } : { kind: 'taskbar' };
+  syncDockTarget();
 
   // 仅当桌宠原本确实坐在普通窗口上（wasOnWindow）且窗口关闭/最大化导致落回任务栏时，
   // 才走自由落体 + 落地翻滚；在任务栏上、刚启动（S.attached 为空）或刚切换角色/皮肤时，

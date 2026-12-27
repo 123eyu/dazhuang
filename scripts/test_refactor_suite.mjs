@@ -181,8 +181,9 @@ await test('character.js 内置角色版本号与 Manifest 规范化单测', asy
   if (typeof globalThis.window === 'undefined') Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, configurable: true });
   globalThis.window = { addEventListener() {}, location: { search: '' } };
   const charMod = await import('../src/js/character.js');
-  const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-  assert.equal(charMod.BUILTIN_DAZHUANG.version, pkgVersion);
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(typeof pkg.version === 'string' && pkg.version.length > 0, 'package.json version 非空');
+  assert.equal(charMod.BUILTIN_DAZHUANG.version, pkg.version);
   assert.ok(charMod.BUILTIN_DAZHUANG.actions.length >= 10);
   const norm = charMod.normalizeManifest({
     id: 'test_pet',
@@ -356,14 +357,14 @@ await test('运行时冒烟：设置面板 store + 全部 7 个页面渲染无�
   }
 });
 
-// 13. 真实运行时冒烟测试：pet/main.js 依赖图与 HOLD_RING_LEN 完整导入校验
-await test('运行时冒烟：pet/ 全部模块导入与关键常量（HOLD_RING_LEN 等）校验', async () => {
+// 13. 真实运行时冒烟测试：pet/main.js 依赖图与 RING_DELAY 完整导入校验
+await test('运行时冒烟：pet/ 全部模块导入与关键常量（RING_DELAY 等）校验', async () => {
   const stateMod = await import('../src/js/pet/state.js');
-  assert.equal(typeof stateMod.HOLD_RING_LEN, 'number');
-  assert.ok(stateMod.HOLD_RING_LEN > 0);
+  assert.equal(typeof stateMod.RING_DELAY, 'number');
+  assert.ok(stateMod.RING_DELAY > 0);
   const mainSrc = fs.readFileSync(path.join(root, 'src/js/pet/main.js'), 'utf8');
-  assert.ok(mainSrc.includes('HOLD_RING_LEN') && mainSrc.split('\n').slice(0, 10).some(l => l.includes('HOLD_RING_LEN')),
-    'pet/main.js 必须导入 HOLD_RING_LEN');
+  assert.ok(mainSrc.includes('RING_DELAY') && mainSrc.split(/\r?\n/).slice(0, 10).some(l => l.includes('RING_DELAY')),
+    'pet/main.js 必须导入 RING_DELAY');
 });
 
 // 14. 回归测试（Bug 1）：768×768 代理图与用户显式体型缩放与角色助手 1:1 一致（不被 1.85x 静默压小）
@@ -973,7 +974,7 @@ await test('回归测试：多帧 WebP 预览跟随显示尺寸、文案改名�
   assert.ok(
     ktBridge.includes('update.apk.part.meta')
     && ktBridge.includes('setRequestProperty("Range", "bytes=$existing-")')
-    && ktBridge.includes('c.responseCode == 206')
+    && (ktBridge.includes('c.responseCode == 206') || ktBridge.includes('code == 206'))
     && ktBridge.includes('c.responseCode == 416')
     && ktBridge.includes('FileOutputStream(part, isPartial)'),
     'PetBridge.kt 必须支持 .meta 归属校验与 HTTP Range 断点续传'
@@ -2584,6 +2585,12 @@ test('锚点单帧编辑不扩散、点击同步一次性全帧一致 + 状态�
   for (const n of ['text','muted','accent','warn']) for (const bg of ['#ffffff','#f1f5f9'])
     assert.ok(cr(lv(n), bg) >= 4.5, '浅色 --' + n + ' 对 ' + bg + ' 对比度应 >=4.5，实际 ' + cr(lv(n),bg).toFixed(2));
   assert.ok(html.includes(':root[data-theme="light"] .modal-body { color: var(--text); }'), '浅色弹窗正文不得用深色主题浅字');
+  // 动作属性「绑定到系统交互事件」选项底色不得沿用深色硬编码 #171a21（浅色字色在其上不可读）
+  const bindLight = html.match(/:root\[data-theme="light"\] \.ap-bind-opt \{([^}]*)\}/);
+  assert.ok(bindLight, '浅色主题必须覆盖 .ap-bind-opt 底色');
+  const bindBg = bindLight[1].match(/background:\s*(#[0-9a-f]{6})/)[1];
+  assert.ok(cr(lv('text'), bindBg) >= 4.5, '浅色绑定选项文字对底色对比度应 >=4.5，实际 ' + cr(lv('text'), bindBg).toFixed(2));
+  assert.ok(html.includes(':root[data-theme="light"] .fx-toggle-btn,'), '浅色主题必须覆盖特效开关默认态底色');
   const bar = html.match(/\.statusbar \{[^}]*\}/);
   assert.ok(bar, '应能定位 .statusbar 样式');
   assert.ok(/height:\s*28px/.test(bar[0]) && /flex:\s*0 0 28px/.test(bar[0]),
@@ -2612,11 +2619,13 @@ test('Dev.58 回归：安卓端仅保留 ZIP 导入、URL 安全提示与异构 
 
   const ioSrc = fs.readFileSync(path.join(root, 'src/js/calibrator/io.js'), 'utf8');
   const urlFnStart = ioSrc.indexOf('export async function loadFromRemoteUrl(');
-  const urlFnHead = ioSrc.slice(urlFnStart, urlFnStart + 260);
-  assert.ok(urlFnHead.includes('bridge.isAndroid && bridge.isAndroid()'),
-    'loadFromRemoteUrl 必须在发起网络请求前提前拦截安卓端');
+  const urlFnHead = ioSrc.slice(urlFnStart, urlFnStart + 1000);
+  assert.ok(urlFnHead.includes('openConfirmDialog'),
+    'loadFromRemoteUrl 遇到不安全/私网 URL 时必须弹窗确认');
   assert.ok(ioSrc.includes("if ($('btnPickDir')) $('btnPickDir').hidden = true;"),
-    '安卓端角色助手应隐藏文件夹与在线 URL 导入入口');
+    '安卓端角色助手应隐藏文件夹导入入口');
+  assert.ok(!ioSrc.includes("$('btnLoadUrl').hidden = true"),
+    '安卓端角色助手不再隐藏在线 URL 导入入口（与外观页策略对齐）');
 
   const ri = await import('../src/js/shared/remote_import.js');
   const safe = ri.inspectRemoteCharacterUrl('https://example.com/a/character.json');
@@ -2647,4 +2656,78 @@ test('Dev.58 回归：安卓端仅保留 ZIP 导入、URL 安全提示与异构 
   assert.equal((libRs.match(/\.unwrap\(\)/g) || []).length, 0, 'src-tauri/src/lib.rs 不应引入 .unwrap()');
   assert.ok(libRs.includes('let origin_mon = all_mons') && libRs.includes('sx >= m.x && sx < m.x + m.w'),
     'open_panel 必须先按物理左上角匹配所在显示器再计算中心点');
+});
+
+test('Dev.68 回归：安卓 URL 导入一致性、confirmModal onCancel/ESC、follow 守卫与全链路流式下载上限', async () => {
+  const ioSrc = fs.readFileSync(path.join(root, 'src/js/calibrator/io.js'), 'utf8');
+  const lookSrc = fs.readFileSync(path.join(root, 'src/js/panel/page_look.js'), 'utf8');
+  const histSrc = fs.readFileSync(path.join(root, 'src/js/calibrator/history.js'), 'utf8');
+  const decSrc = fs.readFileSync(path.join(root, 'src/js/anim_decoder.js'), 'utf8');
+  const petMainSrc = fs.readFileSync(path.join(root, 'src/js/pet/main.js'), 'utf8');
+
+  assert.ok(lookSrc.includes('id="btn-imp-url"') && !ioSrc.includes("$('btnLoadUrl').hidden = true"),
+    '外观页与角色助手安卓端 URL 导入策略必须一致');
+  assert.ok(ioSrc.includes('export function openConfirmDialog({ title, html, onConfirm, onCancel })')
+    && ioSrc.includes("if (e.key === 'Escape')"),
+    'openConfirmDialog 应统一支持 onCancel 与 ESC 关闭');
+  assert.ok(ioSrc.includes('openConfirmDialog') && ioSrc.includes('安全提示：确认继续导入')
+    && ioSrc.includes('onCancel: () => done(false)'),
+    '角色助手不安全 URL 提示应复用 openConfirmDialog 的 onConfirm/onCancel');
+  assert.ok(ioSrc.includes("if ($('btnPickDir')) $('btnPickDir').hidden = true;"),
+    '安卓端角色助手仍须隐藏文件夹导入入口');
+  assert.ok(ioSrc.includes('bridge.fetchWithProxy(fu, fo)'),
+    'calibrator/io.js 导出抓图应复用内置代理与流式大小上限');
+  assert.ok(histSrc.includes('bridge.fetchWithProxy(fu, fo)'),
+    'calibrator/history.js 保存抓图应复用内置代理、超时与流式大小上限');
+  assert.ok(decSrc.includes('resp.body.getReader()') && decSrc.includes('blob.size > MAX_BLOB_BYTES'),
+    'anim_decoder.js 动图抓取应流式限流并在回退分支复核 blob.size');
+  assert.ok(petMainSrc.includes('if (!S.panelOpen && !S.dragging && !S.phys && !S.snapHold) bridge.requestSeat();'),
+    '桌面端面板在前台开启 follow 时保留 !S.panelOpen，避免 request_seat() 将面板误判为任务栏');
+
+  const ri = await import('../src/js/shared/remote_import.js');
+  let cancelled = false;
+  let released = false;
+  const mockChunks = [new Uint8Array(0), new Uint8Array(60), new Uint8Array(60)];
+  let idx = 0;
+  const fakeStreamResp = {
+    ok: true,
+    headers: { get: () => null },
+    body: {
+      getReader: () => ({
+        async read() {
+          if (idx >= mockChunks.length) return { done: true, value: undefined };
+          return { done: false, value: mockChunks[idx++] };
+        },
+        async cancel() { cancelled = true; },
+        releaseLock() { released = true; }
+      })
+    }
+  };
+  await assert.rejects(
+    () => ri.fetchBytesLimited(async () => fakeStreamResp, 'https://example.com/big.zip', 100, '远程角色包'),
+    /过大/
+  );
+  assert.equal(cancelled, true, '流式响应超限时必须立即调用 reader.cancel()');
+  assert.equal(released, true, '流式响应结束或异常时必须释放 reader 锁');
+
+  let headerCancelled = false;
+  const fakeOversizeHeaderResp = {
+    ok: true,
+    headers: { get: k => (k.toLowerCase() === 'content-length' ? '500' : null) },
+    body: { async cancel() { headerCancelled = true; } }
+  };
+  await assert.rejects(
+    () => ri.fetchBytesLimited(async () => fakeOversizeHeaderResp, 'https://example.com/big2.zip', 100, '远程角色包'),
+    /过大/
+  );
+  assert.equal(headerCancelled, true, 'content-length 超限时必须取消响应体');
+
+  const fallbackResp = {
+    ok: true,
+    headers: { get: () => null },
+    body: null,
+    async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer; }
+  };
+  const fb = await ri.fetchBytesLimited(async () => fallbackResp, 'https://example.com/ok.zip', 100, '远程角色包');
+  assert.equal(fb.bytes.length, 4, '无 getReader() 时应安全回退 arrayBuffer()');
 });
