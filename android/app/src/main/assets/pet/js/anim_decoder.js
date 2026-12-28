@@ -71,7 +71,11 @@ function sniffAnimatedMime(bytes) {
   return '';
 }
 
-export async function decodeBlobMedia(blob, fileName = '') {
+// opts.firstOnly：只解码首帧先行显示，返回 totalFrames 与 decodeRest(onFrame)。
+// decodeRest 逐帧回调（onFrame 可 async，调用方借此分片让出主线程），
+// 返回实际交付帧数；超像素上限/单帧超时即停（与全量解码的截断口径一致）。
+export async function decodeBlobMedia(blob, fileName = '', opts = {}) {
+  const firstOnly = !!(opts && opts.firstOnly);
   if (!blob || blob.size > MAX_BLOB_BYTES) return null;
   let mime = (blob && blob.type && blob.type !== 'application/octet-stream')
     ? blob.type
@@ -104,7 +108,8 @@ export async function decodeBlobMedia(blob, fileName = '') {
           if (count >= 1 && count <= MAX_FRAMES) {
             const frames = [];
             let w = 0, h = 0, totalPixels = 0, overLimit = false;
-            for (let i = 0; i < count; i++) {
+            const decodeUpTo = firstOnly ? Math.min(1, count) : count;
+            for (let i = 0; i < decodeUpTo; i++) {
               if (timedOut) { overLimit = true; break; }
               const res = await decoder.decode({ frameIndex: i });
               const vf = res.image;
@@ -133,7 +138,66 @@ export async function decodeBlobMedia(blob, fileName = '') {
               }
             }
             if ((!overLimit && !timedOut && frames.length) || frames.length >= 2) {
-              return { animated: frames.length > 1, mime, width: w, height: h, frames };
+              if (firstOnly && count > 1) {
+                const restBuf = buf;
+                const firstPixels = totalPixels;
+                const decodeRest = async onFrame => {
+                  let delivered = 0;
+                  let pixels = firstPixels;
+                  const dec2 = new ImageDecoder({ data: restBuf, type: mime });
+                  try {
+                    await dec2.tracks.ready;
+                    for (let i = 1; i < count; i++) {
+                      let res;
+                      let frameTimer = 0;
+                      try {
+                        res = await Promise.race([
+                          dec2.decode({ frameIndex: i }),
+                          new Promise((_, reject) => {
+                            frameTimer = setTimeout(
+                              () => reject(new Error('frame decode timeout')), LOAD_TIMEOUT_MS);
+                          })
+                        ]);
+                      } catch (_) { break; }
+                      finally { clearTimeout(frameTimer); }
+                      const vf = res.image;
+                      let frame = null;
+                      try {
+                        const fw = vf.displayWidth || vf.codedWidth;
+                        const fh = vf.displayHeight || vf.codedHeight;
+                        if (fw > MAX_DIM || fh > MAX_DIM) break;
+                        const k = Math.min(1, MAX_CANVAS_DIM / Math.max(1, fw), MAX_CANVAS_DIM / Math.max(1, fh));
+                        const dw = Math.max(1, Math.round(fw * k));
+                        const dh = Math.max(1, Math.round(fh * k));
+                        pixels += dw * dh;
+                        if (pixels > MAX_TOTAL_PIXELS) break;
+                        frame = {
+                          source: makeFrameCanvas(vf, dw, dh),
+                          dur: Math.max(0.02, (vf.duration || 100000) / 1e6)
+                        };
+                      } finally {
+                        vf.close();
+                      }
+                      if (!frame) break;
+                      delivered++;
+                      // onFrame 返回 false 表示调用方已取消（换肤/淘汰），立即停解
+                      if (await onFrame(frame, i) === false) break;
+                    }
+                  } catch (_) { /* 解码器异常按已交付帧数截断 */ }
+                  finally {
+                    try { dec2.close(); } catch (_) {}
+                  }
+                  return delivered;
+                };
+                return {
+                  animated: true, mime, width: w, height: h, frames,
+                  totalFrames: count, decodeRest
+                };
+              }
+              return {
+                animated: frames.length > 1, mime, width: w, height: h, frames,
+                totalFrames: count
+              };
             }
             // 超限/超时/无帧：落到下方静图路径，至少显示首帧
           }
@@ -163,7 +227,8 @@ export async function decodeBlobMedia(blob, fileName = '') {
     mime: mime || 'image/png',
     width: canvas.width,
     height: canvas.height,
-    frames: [{ source: canvas, dur: null }]
+    frames: [{ source: canvas, dur: null }],
+    totalFrames: 1
   };
 }
 
@@ -174,6 +239,7 @@ export async function decodeBlobMedia(blob, fileName = '') {
 export async function loadMediaFrames(urls, hintName = '', opts = {}) {
   const list = Array.isArray(urls) ? urls.filter(Boolean) : [urls].filter(Boolean);
   const staticOnly = !!(opts && opts.staticOnly);
+  const firstOnly = !!(opts && opts.firstOnly);
   for (const url of list) {
     const ext = extOf(url) || extOf(hintName);
     const animMime = ANIM_EXT_MIME[ext];
@@ -200,7 +266,7 @@ export async function loadMediaFrames(urls, hintName = '', opts = {}) {
             if (buf && buf.byteLength > 0 && buf.byteLength <= MAX_BLOB_BYTES) {
               const blob = new Blob([buf], { type: animMime || 'image/png' });
               if (!staticOnly) {
-                const decoded = await decodeBlobMedia(blob, hintName || cand);
+                const decoded = await decodeBlobMedia(blob, hintName || cand, { firstOnly });
                 if (decoded) return { ...decoded, url };
               } else {
                 const objUrl = URL.createObjectURL(blob);
@@ -216,7 +282,8 @@ export async function loadMediaFrames(urls, hintName = '', opts = {}) {
                     width: source.width,
                     height: source.height,
                     url,
-                    frames: [{ source, dur: null }]
+                    frames: [{ source, dur: null }],
+                    totalFrames: 1
                   };
                 }
                 URL.revokeObjectURL(objUrl);
@@ -279,7 +346,7 @@ export async function loadMediaFrames(urls, hintName = '', opts = {}) {
             blob = await resp.blob();
             if (blob.size > MAX_BLOB_BYTES) continue;
           }
-          const decoded = await decodeBlobMedia(blob, hintName || url);
+          const decoded = await decodeBlobMedia(blob, hintName || url, { firstOnly });
           if (decoded) {
             return { ...decoded, url };
           }
@@ -300,7 +367,8 @@ export async function loadMediaFrames(urls, hintName = '', opts = {}) {
         width: source.width || nw,
         height: source.height || nh,
         url,
-        frames: [{ source, dur: null }]
+        frames: [{ source, dur: null }],
+        totalFrames: 1
       };
     }
   }

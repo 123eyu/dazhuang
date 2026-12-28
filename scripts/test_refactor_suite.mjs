@@ -1124,22 +1124,22 @@ await test('回归测试：截图橡皮擦逐个删除命中、画笔大小预�
   const mon = { left: 0, top: 0, width: 1280, height: 720 };
   const barSize = { width: 560, height: 42 };
   const midSel = { left: 200, top: 150, right: 860, bottom: 520, width: 660, height: 370 };
-  // 默认吸附在选框外部下方
+  // fix3：框选全程工具栏保持屏幕下方居中，不吸附选区
   const posBottom = computeToolbarPosition(midSel, barSize, mon, null, 10);
-  assert.strictEqual(posBottom.slot, 'outside-bottom');
-  assert.strictEqual(posBottom.top, 530);
+  assert.strictEqual(posBottom.slot, 'default-bottom');
+  assert.strictEqual(posBottom.top, 720 - 42 - 12);
 
-  // 鼠标靠近底部工具栏时自动切到选框外部上方躲避
+  // 鼠标靠近工具栏也不跳选区上方（旧躲避逻辑已移除）
   const posDodged = computeToolbarPosition(midSel, barSize, mon, { x: posBottom.left + 80, y: posBottom.top + 10 }, 10);
-  assert.strictEqual(posDodged.slot, 'outside-top');
-  assert.strictEqual(posDodged.top, 98);
+  assert.strictEqual(posDodged.slot, 'default-bottom');
+  assert.strictEqual(posDodged.top, posBottom.top);
 
-  // 全屏选框上下外部放不下时，吸附在选框内部底部，鼠标靠近时切内部顶部
+  // 全屏选框上下都覆盖：保持下方（拖动穿透不挡框选）
   const fullSel = { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 };
-  const posInBottom = computeToolbarPosition(fullSel, barSize, mon, null, 10);
-  assert.strictEqual(posInBottom.slot, 'inside-bottom');
-  const posInTop = computeToolbarPosition(fullSel, barSize, mon, { x: posInBottom.left + 50, y: posInBottom.top + 10 }, 10);
-  assert.strictEqual(posInTop.slot, 'inside-top');
+  assert.strictEqual(computeToolbarPosition(fullSel, barSize, mon, null, 10).slot, 'default-bottom');
+  // 选区覆盖整个下方行但上方空：避让到上方
+  const coverBottom = { left: 0, top: 500, right: 1280, bottom: 720, width: 1280, height: 220 };
+  assert.strictEqual(computeToolbarPosition(coverBottom, barSize, mon, null, 10).slot, 'avoid-top');
 
   const shotHtml = fs.readFileSync(path.join(root, 'src/shot.html'), 'utf8');
   assert.ok(shotHtml.includes('data-tool="eraser"') && shotHtml.includes('id="sizePop"'),
@@ -2156,16 +2156,24 @@ await test('Dev.41: isMicro* 全量导入检查、编辑器/运行态一致性�
   assert.equal(fxMod.isMicroTriggeredFxMode('zzz'), false);
   assert.equal(fxMod.isMicroTriggeredFxMode('scratch'), false);
   // 验证 microRegionsOf 逻辑无未定义引用：将 geometry.js 的 microRegionsOf 抽取验证或直接动态执行
-  const fnMatch = geoSrc.match(/export function microRegionsOf\(cfg\)\s*\{[\s\S]*?\n\}/);
-  assert.ok(fnMatch, '未找到 microRegionsOf');
-  const microRegionsOf = new Function('isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', `return (${fnMatch[0].replace(/^export\s+/, '')})`)(fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger);
+  const fnMatch = geoSrc.match(/export function microRegionsOf\(cfg, actId = CS\.curActId\)\s*\{[\s\S]*?\n\}/);
+  const cryMatch = geoSrc.match(/export function isCryBoundAction\([\s\S]*?\n\}/);
+  const rawMatch = geoSrc.match(/function microRegionsOfRaw\(cfg\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(fnMatch && cryMatch && rawMatch, '未找到 microRegionsOf');
+  const microRegionsOf = new Function('CS', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion',
+    `${cryMatch[0].replace(/^export\s+/, '')}\n${rawMatch[0]}\nreturn (${fnMatch[0].replace(/^export\s+/, '')})`)(
+    { curActId: 'huglegs', curSpec: { bindings: { cry: 'huglegs' } } },
+    fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion);
   const parsed = microRegionsOf({
     regions: [
       { mode: 'typingBubbles', alwaysOn: true, amp: 8, period: 1.2, box: [0.1, 0.4, 0.9, 0.6] },
       { mode: 'zzz', alwaysOn: true, amp: 6, period: 2.6, box: [0.5, 0.05, 0.8, 0.3] },
     ]
   });
-  assert.equal(parsed.length, 2);
+  assert.equal(parsed.length, 3, 'cry 动作末尾补虚拟默认泪珠选区');
+  assert.equal(parsed[2].mode, 'tears');
+  assert.equal(parsed[2].trigger, 'cry');
+  assert.equal(microRegionsOf({ regions: parsed.slice(0, 2) }, 'music').length, 2, '非 cry 动作不补虚拟泪珠');
   assert.equal(parsed[0].alwaysOn, true, '触发型 FX 必须保留 alwaysOn');
   assert.equal(parsed[1].alwaysOn, true, 'interact.27 起全部特效可配触发，zzz 保留 alwaysOn');
 });
@@ -2186,7 +2194,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
 
   // 运行期逻辑验证：提取 microRegionsOf / isMicroPerFrameMode / ensureEditableMicroCfg / setMicroPerFrameMode
   const fxMod = await import('../src/js/shared/micro_fx.js');
-  const mockCS = { curFrameIdx: 0, curVariant: 'v1' };
+  const mockCS = { curFrameIdx: 0, curVariant: 'v1', curActId: 'music', curSpec: { bindings: { cry: 'huglegs' } } };
   const makeOv = (act, create = false) => {
     act.skinOverrides = act.skinOverrides || {};
     if (!act.skinOverrides.v1 && create) act.skinOverrides.v1 = {};
@@ -2198,10 +2206,12 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
     return m[0].replace(/^export\s+/, '');
   };
   const api = new Function(
-    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'isBuiltinDazhuang', 'currentFrameKey',
+    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'isBuiltinDazhuang', 'currentFrameKey',
     'MICRO_MOTION_BY_SKIN', 'MICRO_MOTION', 'legacySharedApplies', 'isLegacySharedEdit',
     [
       extractFn('effectiveMicroMotionCfg'),
+      extractFn('isCryBoundAction'),
+      geoSrc.match(/function microRegionsOfRaw\(cfg\)\s*\{[\s\S]*?\n\}/)[0],
       extractFn('microRegionsOf'),
       extractFn('isMicroPerFrameMode'),
       extractFn('setMicroPerFrameMode'),
@@ -2209,7 +2219,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
       'return { effectiveMicroMotionCfg, microRegionsOf, isMicroPerFrameMode, setMicroPerFrameMode, ensureEditableMicroCfg };'
     ].join('\n')
   )(
-    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, () => false, () => null,
+    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, () => false, () => null,
     {}, {}, () => true, () => false
   );
 
@@ -2231,7 +2241,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
   const s0 = api.ensureEditableMicroCfg(act, 0);
   s0.regions.push({ enabled: true, mode: 'sway', amp: 5, period: 3, angle: 0, box: [0.2, 0.6, 0.8, 0.9] });
   assert.equal(Array.isArray(act.skinOverrides.v1.microMotion.list), false, '默认编辑不得生成 ov.microMotion.list');
-  assert.equal(api.effectiveMicroMotionCfg(act, 0).regions.length, 2);
+  assert.equal(api.effectiveMicroMotionCfg(act, 0).regions.length, 2, '非 cry 动作不实化默认泪珠');
   assert.equal(api.effectiveMicroMotionCfg(act, 1).regions.length, 2);
   assert.equal(api.effectiveMicroMotionCfg(act, 2).regions.length, 2);
 
@@ -2249,7 +2259,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
   api.setMicroPerFrameMode(act, false, 1);
   assert.equal(api.isMicroPerFrameMode(act), false);
   assert.equal(Array.isArray(act.skinOverrides.v1.microMotion.list), false, '切回关闭必须清除 list');
-  assert.equal(api.effectiveMicroMotionCfg(act, 0).regions.length, 3);
+  assert.equal(api.effectiveMicroMotionCfg(act, 0).regions.length, 3, '收敛第 1 帧后全帧共享（非 cry 无默认泪珠）');
   assert.equal(api.effectiveMicroMotionCfg(act, 1).regions.length, 3);
   assert.equal(api.effectiveMicroMotionCfg(act, 2).regions.length, 3);
 

@@ -1,7 +1,8 @@
 // 键盘打字、音量/音频听歌、剪贴板监听、提醒调度与投掷物发射
 import { bridge } from '../bridge.js';
 import { resolveAssetUrls } from '../character.js';
-import { engine, IS_MAIN, KEY_COOLDOWN, TYPING_HOLD, REMIND_SHOW, CLIP_EXPIRE, MUSIC_STOP, S, wall, now } from './state.js';
+import { engine, IS_MAIN, KEY_COOLDOWN, REMIND_SHOW, CLIP_EXPIRE, MUSIC_STOP, S, wall, now } from './state.js';
+import { normalizeTypingHold } from '../config.js';
 import { currentScale } from './geometry.js';
 import { layoutNow } from './seat.js';
 import { pickUserLoopAction } from './main.js';
@@ -19,7 +20,8 @@ export function onKey(p) {
   const typingAct = engine.resolveBinding('typing');
   // 角色未配置「敲键盘」动作时仅计按键统计，不触发飘动键盘按键动画或打断当前动作
   if (!typingAct || !engine.hasAction(typingAct)) return;
-  S.typingUntil = t + TYPING_HOLD;
+  // 停打保持时长用户可调（设置→交互与显示，默认 3 秒，旧写死 1.2 秒太快）
+  S.typingUntil = t + normalizeTypingHold(S.cfg && S.cfg.pet && S.cfg.pet.typing_hold);
   S.shyActive = false;
   if (!S.phys && !S.remind && !S.dragging && !S.peek && !S.show && !S.hoverPreview) {
     S.typingActive = true;

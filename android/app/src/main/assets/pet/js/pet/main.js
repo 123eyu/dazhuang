@@ -2,7 +2,7 @@
 import { bridge } from '../bridge.js';
 import { loadConfig, serializeConfig, getActiveCharState, setActiveCharState, todayStr, DEFAULT_SKIN, SCALE_MIN, SCALE_MAX, SIZE_MIN, SIZE_MAX, DEFAULT_SIZE, effectiveScaleBoundsForMetrics, resolveCharEffectiveMetrics } from '../config.js';
 import { BUILTIN_DAZHUANG, isTriggerAction } from '../character.js';
-import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget } from './state.js';
+import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget, syncLazyPause } from './state.js';
 import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorOverlap, headLine, footLine, petReachable, defaultSeat, mySlot, recallPet, seatBottomY, applyResizeKeepAnchor, rollDailyStatsIfNeeded, clampToVisibleMonitors } from './geometry.js';
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
 import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
@@ -14,7 +14,8 @@ import { pickDistinct } from '../shared/inst_dedup.js';
 import { applyInstCollidePatch } from '../shared/inst_collide.js';
 import { remindStartGate, pickDueReminder } from '../shared/remind_logic.js';
 import { perfModeOn, perfBusy, perfTickDelayMs, perfRenderInterval, perfPollInterval } from '../shared/perf_mode.js';
-import { devOverlayOn, devOverlayRects, drawDevOverlay } from '../shared/dev_overlay.js';
+import { devOverlayOn, devOverlayRects, drawDevOverlay, devHeadOverlay, ringDevGeometry } from '../shared/dev_overlay.js';
+import { statSaveDue, snapshotUnchanged, persistDelaySec } from '../shared/persist_logic.js';
 import { CROP_MARGIN, visibleBoxRect, unionBoxes } from '../shared/android_crop.js';
 
 // 只有桌面端常驻旋转留白；移动端每帧扩窗会让悬浮窗在拖拽中抖动、偏离手指
@@ -77,6 +78,8 @@ function applyCrop(next) {
   if (prev === next) return false;
   if (prev && next && prev.x === next.x && prev.y === next.y && prev.w === next.w && prev.h === next.h) return false;
   S.crop = next;
+  // 气泡钳制用：effects 按裁切可见区钳制台词气泡，防画进裁掉区被窗口切
+  engine.androidCrop = next ? { ...next } : null;
   const lay = layoutNow();
   if (next) bridge.setCropRect(next.x, next.y, next.w, next.h);
   else bridge.setCropRect(0, 0, lay.W, lay.H);
@@ -267,6 +270,7 @@ export async function boot() {
   if (!S.attached) S.attached = { kind: 'taskbar' };
   S.ready = true;
   document.addEventListener('visibilitychange', () => {
+    syncLazyPause();
     if (document.hidden || S.hidden) {
       stopLayoutPoll();
     } else {
@@ -755,7 +759,7 @@ export function bindEvents() {
   };
   canvas.addEventListener('lostpointercapture', onDragInterrupt);
   window.addEventListener('blur', onDragInterrupt);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) abortDrag(); });
+  document.addEventListener('visibilitychange', () => { syncLazyPause(); if (document.hidden) abortDrag(); });
   const openSettingsFromRightClick = () => {
     // 多只大壮：点任意一只右键都能出菜单（面板为全局设置）
     if (!S.cfg || !S.cfg.pet.right_click) return;
@@ -832,8 +836,11 @@ export function bindEvents() {
     bridge.getLayout().then(updateLayoutMeta).catch(() => {});
   });
   bridge.on('fullscreen', p => {
-    if (!IS_MAIN) return; // 全屏隐藏由主宠统一决策并同步状态（S10）
+    // 所有 pet 窗口先置位 + 同步懒帧暂停（额外大壮全屏时也要停编译），
+    // 全屏自动隐藏的决策仍只由主宠统一做并同步状态（S10）
     S.fullscreen = !!(p && p.on);
+    syncLazyPause();
+    if (!IS_MAIN) return;
     const pinTop = !!(S.cfg && S.cfg.pet && S.cfg.pet.pin_topmost);
     if (S.fullscreen && !pinTop && !S.hidden && !S.panelOpen && !S.dragging) {
       S.autoHidden = true;
@@ -927,6 +934,7 @@ export function bindEvents() {
     if (p && p.label && p.label !== LABEL) return;
     S.autoHidden = false;
     S.hidden = true;
+    syncLazyPause();
     stopLayoutPoll();
   });
   // 单实例第二进程/托盘叫回等外部 show：同步前端 hidden 状态，
@@ -935,7 +943,7 @@ export function bindEvents() {
     if (p && p.label && p.label !== LABEL) return;
     S.autoHidden = false;
     if (IS_MAIN) setHidden(false);
-    else { S.hidden = false; bridge.showPet(true).catch(() => {}); }
+    else { S.hidden = false; syncLazyPause(); bridge.showPet(true).catch(() => {}); }
     refreshLayoutNow();
   });
 }
@@ -1027,6 +1035,7 @@ export async function onPanelCmd(p) {
         S.autoHidden = false;
         refreshLayoutNow();
       }
+      syncLazyPause();
     }
     return;
   }
@@ -1108,7 +1117,7 @@ export async function onPanelCmd(p) {
   if (p.cmd === 'recall' || p.cmd === 'show') {
     S.autoHidden = false;
     if (IS_MAIN) setHidden(false);
-    else { S.hidden = false; bridge.showPet(true).catch(() => {}); }
+    else { S.hidden = false; syncLazyPause(); bridge.showPet(true).catch(() => {}); }
     if (p.cmd === 'recall') recallPet('panel');
     return;
   }
@@ -1276,7 +1285,14 @@ export async function onPanelCmd(p) {
         if (petChanged('instances')) {
           bridge.setInstances(patch.pet.instances || 0).catch(() => 0);
         }
-        await persist();
+        // 一般不 await：落盘走 2 秒合并调度，ack 只确认已应用。
+        // 但 follow 开启后重同步 dock 依赖 Rust follow_on 已更新，
+        // 该次必须 await persist(true) 真落盘后再同步（防竞态回归）。
+        if (petChanged('follow') && S.cfg.pet.follow && bridge.isDesktop()) {
+          await persist(true);
+        } else {
+          persist();
+        }
         if (petChanged('follow') && S.cfg.pet.follow && bridge.isDesktop()) {
           S._dockSent = -1;
           syncDockTarget();
@@ -1298,7 +1314,7 @@ export async function onPanelCmd(p) {
         bridge.emit('panel-cmd', { cmd: 'inst-state-request' }).catch(() => {});
         await sleep(300);
       }
-      await persist();
+      await persist(true); // 退出强制落盘：取消合并窗口立即写最新快照，不丢配置
       await bridge.quit();
       break;
   }
@@ -1672,12 +1688,32 @@ export function tickInner(tIn) {
     S.lastRenderAt = t;
     engine.render(t);
     if (_devOverlay && canvas && engine.ctx) {
-      // 开发者模式叠加：只画不拦截，裁切/穿透/拖拽逻辑不变
+      // 开发者模式叠加：只画不拦截，裁切/穿透/拖拽/判定逻辑不变；
+      // 关时整段不执行，零计算零绘制。开时每帧按当前动作/缩放/翻转重算。
       let _box = null;
       try { _box = currentVisibleBox(); } catch (e) { _box = null; }
       const _lay = layoutNow();
-      drawDevOverlay(engine.ctx, devOverlayRects({ crop: S.crop, lay: _lay, box: _box }),
-        _lay.W > 0 ? canvas.width / _lay.W : 1);
+      const _rects = devOverlayRects({ crop: S.crop, lay: _lay, box: _box });
+      let _head = null;
+      let _ring = null;
+      try {
+        const _headNorm = engine.headRegionNorm ? engine.headRegionNorm(t) : null;
+        _head = devHeadOverlay({ lay: _lay, visible: _rects && _rects.visible, headNorm: _headNorm });
+      } catch (e) { _head = null; }
+      // 圆环判定区：屏幕物理坐标 -> 桌宠画布逻辑坐标（窗口左上为原点）。
+      // 画布外部分被自然裁剪；扇区/半径口径与 ringHit 一致（见 dev_overlay）。
+      if (S.ring && bridge.isDesktop()) {
+        const _cs = S.coordScale || 1;
+        _ring = ringDevGeometry({
+          cx: (S.ring.cx - S.x) / _cs,
+          cy: (S.ring.cy - S.y) / _cs,
+          r: (S.ring.r || 112) / _cs,
+          items: S.ring.items,
+          active: S.ring.active,
+        });
+      }
+      drawDevOverlay(engine.ctx, _rects,
+        _lay.W > 0 ? canvas.width / _lay.W : 1, { head: _head, ring: _ring });
     }
     if (!engine._dragPadDeferred && !engine._reloadResizeDeferred && engine._stageRendered) {
       rendered = true;
@@ -1696,7 +1732,9 @@ export function tickInner(tIn) {
     S.cfg.stat.secs = (S.cfg.stat.secs || 0) + dw;
     S.cfg.stat.total = (S.cfg.stat.total || 0) + dw;
   }
-  if (curWall - S.statSaveAt > 20) { S.statSaveAt = curWall; S.dirty = true; }
+  // 统计落盘 300 秒一次（原 20 秒=静置 180 次/小时写 pet.ini，桌面上每次
+  // rename 都刷新 Explorer 打断 Ctrl 多选）；真配置变化走下方 2 秒合并节流
+  if (statSaveDue(curWall, S.statSaveAt)) { S.statSaveAt = curWall; S.dirty = true; }
 
   // 命中掩膜（透明区域穿透；相同静态帧掩膜key复用缓存避免反复 getImageData 回读 GPU）
   const curMaskKey = engine._stageMaskKey || '';
@@ -1738,18 +1776,51 @@ export function tickInner(tIn) {
     applyCrop(computeAndroidCrop());
   }
 
-  // 配置落盘
-  if (S.dirty && t - S.saveAt > 1.2) {
-    S.saveAt = t;
-    persist(); // 成功后才清 dirty，失败自动重试（见 persist））
-  }
+  // 配置落盘：persist 内部合并节流（距上次实际写盘不足 2 秒的变化攒到
+  // 窗口末尾一次批量写最新快照），tick 只负责把 dirty 交给调度器；
+  // 成功后才清 dirty，写失败保持 dirty 由后续 tick 重新调度重试
+  if (S.dirty) persist();
 }
 
 let persistChain = Promise.resolve();
-export function persist() {
+let lastSavedSnapshot = null; // 上次成功落盘的序列化快照（相同内容跳过写盘）
+let lastWriteStartedAt = -Infinity; // 上次实际 saveConfig 发起时刻（now() 秒）
+let persistTimer = 0; // 合并窗口定时器（0=无待落盘调度）
+let persistPending = null; // 合并窗口内共享的 { promise, resolve }
+function enqueuePersist() {
   // 串行化：并发 persist 的旧快照不得后完成覆盖新配置
   persistChain = persistChain.then(() => persistOnce()).catch(() => {});
   return persistChain;
+}
+// 配置落盘调度：真变化合并到至少 2 秒间隔批量落盘（原 1.2 秒节流连续
+// 变化时最高约 0.83 次/秒 tmp+rename，pet.ini 在桌面时 Explorer 绿条
+// 常驻刷新）。窗口内多次 persist 共用一个定时器，到期只写一次最新快照；
+// 返回的 Promise 在实际落盘后 resolve，调用方不 await 也不丢（定时器
+// 独立持有）。force=true（退出）取消窗口立即落盘并等待完成，不丢配置。
+export function persist(force = false) {
+  if (force) {
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = 0; }
+    const pending = persistPending;
+    persistPending = null;
+    const run = enqueuePersist();
+    if (pending) run.then(pending.resolve, pending.resolve);
+    return run;
+  }
+  const delay = persistDelaySec(now(), lastWriteStartedAt);
+  if (delay <= 0) return enqueuePersist();
+  if (!persistPending) {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    persistPending = { promise, resolve };
+    persistTimer = setTimeout(() => {
+      persistTimer = 0;
+      const pending = persistPending;
+      persistPending = null;
+      if (pending) enqueuePersist().then(pending.resolve, pending.resolve);
+    }, delay * 1000);
+  }
+  // 已有合并窗口在等：后续变化并入同一次落盘（快照到期时才序列化）
+  return persistPending.promise;
 }
 export async function persistOnce() {
   // 额外的大壮不写配置：它们的皮肤 / 动作 / 大小每次启动随机，
@@ -1774,12 +1845,22 @@ export async function persistOnce() {
   }
   S.cfg.stat.date = S.cfg.stat.date || todayStr();
   const snapshot = serializeConfig(S.cfg);
+  // 与上次成功快照相同：内容没变，不写盘（避免 pet.ini rename 刷新桌面），
+  // dirty 直接清掉；退出路径的 persist 同样受益，统计秒数变了则照常写
+  if (snapshotUnchanged(snapshot, lastSavedSnapshot)) {
+    S.dirty = false;
+    return;
+  }
   try {
+    // 只在真正写盘时占合并窗口：快照相同跳过的不算，紧接着的真变化可立即写
+    lastWriteStartedAt = now();
+    S.saveAt = lastWriteStartedAt;
     await bridge.saveConfig(snapshot);
+    lastSavedSnapshot = snapshot;
     if (serializeConfig(S.cfg) === snapshot) S.dirty = false;
   } catch (e) {
     log('SAVE FAIL ' + e);
-    S.dirty = true; // 失败保持 dirty，tick 退避后重试
+    S.dirty = true; // 失败保持 dirty，tick 经合并调度在窗口后重试（不连环打写盘）
     S.saveAt = now();
   }
 }

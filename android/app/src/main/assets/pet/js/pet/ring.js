@@ -20,6 +20,8 @@ export function ringItems() {
       : path.replace(/^.*[\\/]/, ''));
     return {
       kind,
+      // path 供 fx 层提取真图标（网址/添加扇区前端不取图标，走矢量兜底）
+      path,
       label: raw.replace(/\s+/g, ' ').slice(0, 24) || (kind === 'url' ? '网址' : '文件')
     };
   });

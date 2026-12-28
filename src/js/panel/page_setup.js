@@ -26,7 +26,7 @@ export function renderSetup() {
           <div class="row"><div class="grow"><div class="label">剪贴板提醒</div></div>${switchHtml(!!p.clip, 'clip')}</div>
           <div class="row"><div class="grow"><div class="label">听歌检测</div></div>${switchHtml(!!p.music, 'music')}</div>
           <div class="row"><div class="grow"><div class="label">性能模式</div><div class="desc">待机降帧、画面无变化不重绘、常开特效粒子减半，降低 CPU 与发热；待机动画略不如全帧顺滑，拖拽/抛飞/互动/提醒/预览自动恢复全帧</div></div>${switchHtml(!!p.perf_mode, 'perf_mode')}</div>
-          <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围；判断裁切是否正确用，关闭不显示、不影响穿透与拖拽</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
+          <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围，橙色=摸头判定区（眼框推导，无眼框按上半身降级并标注）、蓝虚线框=身体区；圆环打开时另显示扇区边界/中心圆/触发半径（品红外圈=1.3R判定边界）。判断裁切与判定范围用，关闭不显示、不影响穿透、拖拽与判定</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
         </div>
       </div>` : `
       <div class="section setting-group">
@@ -34,13 +34,14 @@ export function renderSetup() {
         <div class="row"><div class="grow"><div class="label">右键菜单</div><div class="desc">右键角色打开本设置面板</div></div>${switchHtml(p.right_click !== 0, 'right_click')}</div>
         <div class="row"><div class="grow"><div class="label">吸附窗口</div><div class="desc">坐到前台窗口上边缘并跟随移动，关闭则固定在原地</div></div>${switchHtml(!!p.follow, 'follow')}</div>
         <div class="row${p.pin_topmost !== 0 ? ' ia-disabled' : ''}" id="taskbar-guard-row"><div class="grow"><div class="label">任务栏遮挡保护</div><div class="desc" id="taskbar-guard-desc">${p.pin_topmost !== 0 ? '已开启全屏置顶，默认压在任务栏之上；关闭全屏置顶后可调整' : '桌宠与任务栏重叠时保持在任务栏之上（遇到全屏应用自动让位）'}</div></div>${switchHtml(p.taskbar_guard !== 0, 'taskbar_guard', p.pin_topmost !== 0)}</div>
-        <div class="row"><div class="grow"><div class="label">全屏置顶</div><div class="desc">置于所有应用（含全屏与任务栏）之上；关闭后吸附窗口仅高于目标窗口，自由放置不挡全屏</div></div>${switchHtml(p.pin_topmost !== 0, 'pin_topmost')}</div>
+        <div class="row"><div class="grow"><div class="label">全屏置顶</div><div class="desc">置于所有应用（含全屏与任务栏）之上；关闭后保持在普通窗口之上，遇到全屏应用、开始菜单自动让位</div></div>${switchHtml(p.pin_topmost !== 0, 'pin_topmost')}</div>
         <div class="row"><div class="grow"><div class="label">贴边偷看</div><div class="desc">靠近屏幕四边时半露头偷偷眨眼，点击或拖出即恢复</div></div>${switchHtml(!!p.snap_edge, 'snap_edge')}</div>
         <div class="row"><div class="grow"><div class="label">键盘监听</div><div class="desc">敲键盘时切换打字互动（关闭可降低 CPU 占用）</div></div>${switchHtml(p.key_log !== 0, 'key_log')}</div>
+        <div class="row"><div class="grow"><div class="label">打字结束保持时长（秒）</div><div class="desc">停打后打字表情保持这么久再切回原动作，默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="typing-hold" step="0.5" min="0" value="${Number.isFinite(Number(p.typing_hold)) && Number(p.typing_hold) > 0 ? Number(p.typing_hold) : 3}" aria-label="打字结束保持时长秒"></div>
         <div class="row"><div class="grow"><div class="label">听歌检测</div><div class="desc">扬声器播放声音时自动戴耳机（仅 Windows）</div></div>${switchHtml(!!p.music, 'music')}</div>
         <div class="row"><div class="grow"><div class="label">剪贴板提醒</div><div class="desc">复制文字后点击角色快速添加提醒</div></div>${switchHtml(!!p.clip, 'clip')}</div>
         <div class="row"><div class="grow"><div class="label">性能模式</div><div class="desc">待机降到约 14fps、画面无变化不重绘、微动低频更新、常开特效粒子减半，Surface/核显/打游戏时更省 CPU 与电量；代价是待机动画略不如全帧顺滑，拖拽/抛飞/互动/提醒/预览自动恢复全帧，结束回落</div></div>${switchHtml(!!p.perf_mode, 'perf_mode')}</div>
-        <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围；判断裁切是否正确用，关闭不显示、不影响穿透与拖拽</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
+        <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围，橙色=摸头判定区（眼框推导，无眼框按上半身降级并标注）、蓝虚线框=身体区；圆环打开时另显示扇区边界/中心圆/触发半径（品红外圈=1.3R判定边界）。判断裁切与判定范围用，关闭不显示、不影响穿透、拖拽与判定</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
       </div>
       <div class="section setting-group">
         <div class="section-title">快捷键与截图</div>
@@ -101,6 +102,14 @@ export function renderSetup() {
       </div>`;
     },
     bind(scope) {
+      const thInput = scope.querySelector('#typing-hold');
+      if (thInput) thInput.addEventListener('change', () => {
+        const n = Number(thInput.value);
+        // 只防无效值（空/非数/<=0 回默认 3），上限不钳制
+        PS.cfg.pet.typing_hold = (Number.isFinite(n) && n > 0) ? n : 3;
+        thInput.value = PS.cfg.pet.typing_hold;
+        scheduleSave();
+      });
       bindSwitches(scope, (tag, val) => {
         PS.cfg.pet[tag] = val ? 1 : 0;
         if (tag === 'pin_topmost') {

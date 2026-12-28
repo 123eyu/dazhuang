@@ -201,6 +201,13 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
     let old = std::fs::read_to_string(path)
         .map(|s| strip_bom(&s).to_string())
         .unwrap_or_default();
+    let merged = merge_unknown(&old, strip_bom(text));
+    // 合并后与旧内容完全相同：不写盘。pet.ini 在桌面/exe 同目录时，
+    // 每次 tmp+rename 都会触发 Explorer 刷新桌面、打断 Ctrl 多选，
+    // 内容没变的保存（统计节流、重复 persist）没必要惊动文件系统。
+    if merged == old {
+        return Ok(());
+    }
     // 保险：旧文件明明有内容却丢了 [pet] 段（被别的程序截断 / 写坏），
     // 先留一份备份再覆盖，避免用户设置被默认值无声抹掉
     if !old.is_empty() {
@@ -209,7 +216,12 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
             let _ = std::fs::write(path.with_extension("ini.bak"), &old);
         }
     }
-    let merged = merge_unknown(&old, strip_bom(text));
+    // tmp 保留在 pet.ini 同目录：写到系统临时目录再 rename，跨卷时
+    // std::fs::rename 在 Windows 上直接失败（桌面被重定向到其他盘/OneDrive
+    // 时很常见）；且最终 rename 替换桌面上的 pet.ini 本身就会触发 Explorer
+    // 目录变更通知，挪走 tmp 只能少掉 tmp 的创建/删除通知、治不了绿条。
+    // 真正的杠杆是降频：前端 persist 合并节流到至少 2 秒一次批量落盘
+    // （persist_logic.js），内容没变上面已直接 return 不写。
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("ini.tmp.{}.{}", std::process::id(), seq));
     std::fs::write(&tmp, merged.as_bytes()).map_err(|e| format!("写入配置失败: {}", e))?;

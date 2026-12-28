@@ -59,6 +59,94 @@ export function resolveFxTrigger(reg) {
   if (reg && reg.alwaysOn === true) return 'always';
   return defaultFxTrigger(reg && reg.mode);
 }
+
+/**
+ * 默认流泪（fix3）：旧路径是 interact 硬编码泪珠粒子，角色助手里选不中、改不了。
+ * 现把默认流泪做成一个虚拟「泪珠」选区（触发=哭时）：助手特效页能选中改位置/
+ * 触发/开关，编辑保存后实化进 regions 随包导出导入；未编辑时运行时仍走旧粒子，
+ * 老包默认行为不变。用户为连戳警告/哭配置了任意自定义特效（或已有泪珠选区，
+ * 含关掉的）时，默认流泪粒子不再叠加——自定义覆盖默认，关掉即真关。
+ * 虚拟选区只出现在勾选「连戳哭泣」(cry binding) 的动作上（kaiwen 纠正）：
+ * 其他动作不出现、不实化进包；fix3 已实化到非 cry 动作且从未编辑的默认泪珠
+ * （带 defaultFx 标记且数值全为默认）按未编辑默认清理，真编辑过（改位置/触发/
+ * 开关/幅值等）或无标记的泪珠是用户真配置，保留不动。
+ */
+export function defaultTearsRegion() {
+  return {
+    enabled: true, mode: 'tears', trigger: 'cry',
+    amp: 6, period: 1.6, angle: 0, box: [0.28, 0.06, 0.72, 0.38], defaultFx: true,
+  };
+}
+/** 是否为实化后从未编辑的默认泪珠：有 defaultFx 标记且每项数值仍为默认。 */
+export function isUneditedDefaultTearsRegion(reg) {
+  if (!reg || reg.defaultFx !== true || reg.mode !== 'tears') return false;
+  const d = defaultTearsRegion();
+  return reg.enabled !== false && reg.alwaysOn !== true
+    && resolveFxTrigger(reg) === 'cry'
+    && Number(reg.amp) === d.amp && Number(reg.period) === d.period
+    && Number(reg.angle || 0) === 0
+    && Array.isArray(reg.box) && reg.box.length >= 4
+    && d.box.every((v, i) => Number(reg.box[i]) === v);
+}
+/**
+ * 该动作的选区是否已接管默认流泪（自定义覆盖默认）。
+ * cryBound 指该动作是否勾选连戳哭泣：非 cry 动作上未编辑的默认实化泪珠
+ * 不算接管（fix3 误实化残留），其余 warn/cry 自定义与真泪珠（含关掉的）照常算。
+ */
+export function defaultTearParticlesSuppressed(regions, cryBound = false) {
+  if (!Array.isArray(regions)) return false;
+  return regions.some(r => r && isMicroOverlayFxMode(r.mode)
+    && (cryBound || !isUneditedDefaultTearsRegion(r))
+    && (r.mode === 'tears' || resolveFxTrigger(r) === 'warn' || resolveFxTrigger(r) === 'cry'));
+}
+/**
+ * 助手选区列表：仅 cry 绑定动作在无自定义 warn/cry 特效时末尾补虚拟默认
+ * 泪珠选区供选中编辑；非 cry 动作不补，并剔除已实化未编辑的默认泪珠，
+ * 使其下次保存/导出不再进包（真编辑过的保留）。
+ */
+export function withDefaultTearsRegion(regions, cryBound = false) {
+  const regs = Array.isArray(regions) ? regions : [];
+  if (!cryBound) return regs.filter(r => !isUneditedDefaultTearsRegion(r));
+  if (regs.length >= 16 || defaultTearParticlesSuppressed(regs, true)) return regs;
+  return [...regs, defaultTearsRegion()];
+}
+/**
+ * 清理一个 microMotion 配置里未编辑的默认实化泪珠（非 cry 动作导出/保存时用，
+ * 含逐帧 list 与顶层 compat 单框残留）；无可清理时原样返回同一对象，
+ * 真编辑过的泪珠与无标记选区一律保留。
+ */
+export function cleanUneditedDefaultTearsCfg(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  let out = cfg;
+  if (Array.isArray(cfg.regions) && cfg.regions.length) {
+    const stripped = cfg.regions.filter(r => !isUneditedDefaultTearsRegion(r));
+    if (stripped.length !== cfg.regions.length) {
+      out = { ...cfg, regions: stripped };
+      if (stripped.length) {
+        const r0 = stripped[0];
+        out.mode = r0.mode;
+        if (Array.isArray(r0.box)) out.box = r0.box.slice();
+        out.angle = Number(r0.angle) || 0;
+        if (Number.isFinite(Number(r0.amp))) out.amp = Number(r0.amp);
+        if (Number.isFinite(Number(r0.period))) out.period = Number(r0.period);
+      } else if (out.mode === 'tears') {
+        delete out.mode; delete out.box; delete out.trigger; delete out.alwaysOn;
+        if (!Array.isArray(out.list)) out.enabled = false;
+      }
+    }
+  } else if ((Array.isArray(cfg.regions) || cfg.defaultFx === true)
+    && isUneditedDefaultTearsRegion({ ...cfg, defaultFx: true })) {
+    // regions 已空但顶层 compat 字段仍是默认泪珠残留，不清会按单框复活
+    out = { ...cfg };
+    delete out.mode; delete out.box; delete out.trigger; delete out.alwaysOn;
+    if (!Array.isArray(out.list)) out.enabled = false;
+  }
+  if (Array.isArray(cfg.list)) {
+    const cleaned = cfg.list.map(slot => cleanUneditedDefaultTearsCfg(slot));
+    if (cleaned.some((slot, i) => slot !== cfg.list[i])) out = { ...out, list: cleaned };
+  }
+  return out;
+}
 /**
  * 特效选区此刻是否显示。state 为布尔信号表（事件未过期/状态进行中均为 true，
  * 另含 legacy 信号 dizzy/bubbles/notes/dust/board/hearts/sweat/zzz）。

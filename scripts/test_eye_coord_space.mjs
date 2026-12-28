@@ -50,8 +50,8 @@ const engine = readFileSync(new URL('../src/js/engine/engine.js', import.meta.ur
 ok(engine.includes('ovBlink.userEdited'), 'effEyeBoxes 区分 ov userEdited 来源');
 ok(engine.includes('info.canvas ? info.boxes : normBoxes(src, info.boxes)'),
   'mapEyeBoxes 对编辑画布坐标直用、ref 坐标才变换');
-ok(engine.includes('mapEyeBoxes(fe && fe.source, headEyeBoxes(act, idx))'),
-  '头部判定眼框同口径');
+ok(engine.includes('headEyeBoxes(act, idx)'),
+  '头部判定眼框同口径（占位帧借首帧 source 归一化，补齐时重算）');
 ok(engine.includes('mapEyeBoxes(src, effEyeBoxes(act, idx))'), '眨眼合成眼框同口径');
 ok(engine.includes('grab.canvas'), '抓点按来源区分坐标系');
 ok(!engine.includes('normBoxes(src, effEyeBoxes'), '无眼框二次变换残留');

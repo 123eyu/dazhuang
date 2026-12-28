@@ -57,3 +57,17 @@ export function cropExpandActive(engine, remind) {
   return !!(remind || engine.say || engine.board || engine.osd || engine.portal
     || len(engine.bubbles) || len(engine.notes) || len(engine.particles) || len(engine.fx));
 }
+
+// 台词气泡可见横向边界（设备像素，气泡绘制坐标系）：安卓窗口是静态并集裁切，
+// 比全画布窄，气泡只钳制在 this.W 内会画进裁掉区被窗口切掉（侧卧头在右侧最明显）。
+// crop 为逻辑 dp（layoutNow 口径），乘 dpr 换到绘制坐标；padL 为外层 translate 的
+// 设备像素偏移。无裁切（桌面/整窗回退）返回全画布，行为与旧版一致。坏数据回退全画布。
+export function sayBubbleBounds({ W = 0, crop = null, dpr = 1, padL = 0 } = {}) {
+  const full = { left: 0, right: fin(W) && W > 0 ? W : 0 };
+  if (!crop || ![crop.x, crop.w].every(fin) || crop.w <= 0 || full.right <= 0) return full;
+  const k = fin(dpr) && dpr > 0 ? dpr : 1;
+  const pad = fin(padL) ? padL : 0;
+  const left = Math.max(0, Math.min(full.right, crop.x * k - pad));
+  const right = Math.max(left, Math.min(full.right, (crop.x + crop.w) * k - pad));
+  return right - left >= 1 ? { left, right } : full;
+}

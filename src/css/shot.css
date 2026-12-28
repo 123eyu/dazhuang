@@ -29,6 +29,8 @@ html, body {
   position: fixed;
   left: 16px;
   top: 12px;
+  /* 定位前隐藏，shot.js positionUI 首次定位后设 visible，防左上角闪烁 */
+  visibility: hidden;
   display: flex;
   align-items: center;
   gap: 8px;

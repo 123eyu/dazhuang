@@ -136,6 +136,9 @@ function say(cat, dur, nx, ny, t = now()) {
 
 function particles(kind, nx, ny, count) {
   if (!interactCfg().particles) return;
+  // 自定义特效覆盖默认流泪：为警告/哭配了特效选区（含助手里编辑/关掉默认泪珠）
+  // 后，硬编码泪珠粒子不再叠加（fix3）
+  if (kind === 'tear' && engine.hasCustomWarnCryFx && engine.hasCustomWarnCryFx()) return;
   engine.addParticles(kind, nx, ny, count);
 }
 

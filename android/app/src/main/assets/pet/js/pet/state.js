@@ -16,7 +16,7 @@ export const IS_MAIN = !INST;
 
 export const THROW_MIN = 620, THROW_MAX = 3200, GRAVITY = 2600;
 export const BOUNCE_K = 0.42, THROW_FRICTION = 0.72, TUMBLE_HOLD = 0.75;
-export const KEY_COOLDOWN = 0.035, TYPING_HOLD = 1.2;
+export const KEY_COOLDOWN = 0.035; // 打字保持时长已改用户可调 typing_hold（默认 3 秒，见 config.js）
 export const HOVER_DELAY = 2.0, HOVER_KEEP = 2.6, SHY_HOLD = 3.0;
 export const REMIND_SHOW = 6.0;
 export const CLIP_EXPIRE = 2.5;
@@ -70,6 +70,14 @@ export const S = {
   // 安卓透明穿透：静态裁切矩形（相对画布左上角）与上次计算时间
   crop: null, cropAt: 0
 };
+
+// 懒帧暂停总同步：全屏/手动隐藏/自动隐藏/页面不可见任一成立就暂停 engine
+// 懒帧编译（setLazyPaused 由 engine 侧提供）。所有改 S.fullscreen/S.hidden/
+// S.autoHidden 的置位点与 visibilitychange 后都必须调一次，额外大壮窗口
+// 同样置位（不只主宠），否则全屏时额外窗口仍在编译帧白耗 CPU。
+export function syncLazyPause() {
+  engine.setLazyPaused(!!(S.fullscreen || S.hidden || S.autoHidden || document.hidden));
+}
 
 export const wall = () => Date.now() / 1000;
 export const now = () => performance.now() / 1000;

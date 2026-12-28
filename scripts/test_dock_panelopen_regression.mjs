@@ -22,8 +22,8 @@ ok(!seat.includes('|| S.panelOpen ||'),
   'applySeat 不得无条件使用 S.panelOpen 屏蔽桌面端吸附与最大化跌落');
 
 // 2. 开启 follow 落盘后强制重同步 dock 目标，避免与 Rust follow_on 更新竞态
-const followSyncIdx = main.indexOf("if (petChanged('follow') && S.cfg.pet.follow && bridge.isDesktop())");
-const persistIdx = main.indexOf('await persist();', main.indexOf("case 'apply':"));
+const followSyncIdx = main.lastIndexOf("if (petChanged('follow') && S.cfg.pet.follow && bridge.isDesktop())");
+const persistIdx = main.indexOf('await persist(true);', main.indexOf("case 'apply':"));
 ok(followSyncIdx > persistIdx && persistIdx > 0,
   'follow 开启后必须在 await persist() 完成（Rust follow_on 已更新）后再重同步 dock 目标');
 const followBlock = main.slice(followSyncIdx, followSyncIdx + 360);

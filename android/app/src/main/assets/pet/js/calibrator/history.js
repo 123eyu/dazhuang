@@ -5,6 +5,7 @@ import { normalizeManifest, resolveAssetUrls, fallbackEffectiveRefH } from '../c
 import { canvasToPngBytes } from '../matting.js';
 import { CS, MAX_HISTORY, allocateUniqueCharMeta, assetKey, clamp, editedAssets, effectiveFrameParams, frameMatteMap, isBuiltinDazhuang, isReservedId, mediaCache, pendingDeleteAssets, pendingRawBlobs, rawSourceBackup, registry, resolveDiskRelPath, sessionChars, setToast , $ } from './state.js';
 import { MAX_ENTRY_BYTES } from '../shared/zip.js';
+import { cleanUneditedDefaultTearsCfg } from '../shared/micro_fx.js';
 import { fetchBytesLimited } from '../shared/remote_import.js';
 import { applyMatteToFrame, assetRootFor, blobUrlFromBytes, canvasToRuntimeProxyBytes, getActionMedia, syncMatteControlsUI } from './media.js';
 import { computeEditorView, drawEditor, drawPreviews } from './renderer.js';
@@ -215,6 +216,18 @@ export function buildExportManifest(variantIds = null) {
     }
     if (Object.keys(mergedOverrides).length) obj.skinOverrides = mergedOverrides;
     else delete obj.skinOverrides;
+    // 非 cry 动作不带默认泪珠进包：fix3 已实化未编辑的默认泪珠在保存/导出时清理
+    // （含未打开编辑过的动作与皮肤覆盖）；真编辑过的泪珠保留
+    if (!(CS.curSpec.bindings && CS.curSpec.bindings.cry === a.id)) {
+      const mm = obj.effects && obj.effects.microMotion;
+      const cleanedMm = cleanUneditedDefaultTearsCfg(mm);
+      if (cleanedMm !== mm) obj.effects = { ...obj.effects, microMotion: cleanedMm };
+      if (obj.skinOverrides) {
+        for (const ov of Object.values(obj.skinOverrides)) {
+          if (ov && ov.microMotion) ov.microMotion = cleanUneditedDefaultTearsCfg(ov.microMotion);
+        }
+      }
+    }
     if (a.grabPoint) obj.grabPoint = { x: Math.round(a.grabPoint.x), y: Math.round(a.grabPoint.y) };
     else delete obj.grabPoint;
     if (a.projectile) obj.projectile = a.projectile;

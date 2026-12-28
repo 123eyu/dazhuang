@@ -453,6 +453,8 @@ export const DEFAULTS = {
     character: 'dazhuang',
     char_order: [],
     follow: 0, pin: 0, seq: 1, key_log: 1, pin_topmost: 1,
+    // 打字结束保持时长（秒）：停打后打字表情保持这么久再切回；默认 3 秒（旧写死 1.2 太快），上限用户自设不钳制
+    typing_hold: 3,
     loop: DEFAULT_LOOP.slice(),
     action_order: ACTIONS.map(a => a[0]),
     hide_key: 'Ctrl+Alt+H', clip: 1, music: 1, remember: 1, right_click: 1,
@@ -497,7 +499,7 @@ export const DEFAULTS = {
 const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay']);
-const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak',
+const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
 
@@ -623,6 +625,13 @@ function boolOf(v, dflt) {
   return !['', '0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 }
 
+/** 打字保持时长（秒）：只防无效值（非有限/<=0 回默认 3），上限不钳制，用户设多大保持多久。 */
+export const TYPING_HOLD_DEFAULT = 3;
+export function normalizeTypingHold(v) {
+  const n = Number(v);
+  return (Number.isFinite(n) && n > 0) ? n : TYPING_HOLD_DEFAULT;
+}
+
 export function loadConfig(text, availableKeys) {
   const cfg = JSON.parse(JSON.stringify(DEFAULTS));
   const ini = parseIni(text);
@@ -709,6 +718,7 @@ export function loadConfig(text, availableKeys) {
   cfg.pet.switch_min = Number.isFinite(swMinRaw) ? Math.max(1, Math.min(120, swMinRaw)) : 8;
   cfg.pet.switch_max = Number.isFinite(swMaxRaw) ? Math.max(cfg.pet.switch_min, Math.min(180, swMaxRaw)) : Math.max(cfg.pet.switch_min, 20);
   cfg.pet.frame_speed = Number.isFinite(fSpdRaw) ? Math.max(0.2, Math.min(4.0, fSpdRaw)) : 1.0;
+  cfg.pet.typing_hold = normalizeTypingHold(pet.typing_hold);
   cfg.pet.sign_phrases = (typeof pet.sign_phrases === 'string' && pet.sign_phrases.length > 0)
     ? decodeIniText(pet.sign_phrases).split(/\r?\n/).map(s => s.trim()).filter(Boolean)
     : [];
@@ -991,6 +1001,7 @@ export function serializeConfig(cfg) {
   push('remember', p.remember ? '1' : '0');
   push('right_click', p.right_click ? '1' : '0');
   push('key_log', p.key_log ? '1' : '0');
+  push('typing_hold', String(normalizeTypingHold(p.typing_hold)));
   push('pin_topmost', p.pin_topmost ? '1' : '0');
   push('music_peak', (Number.isFinite(Number(p.music_peak)) ? Number(p.music_peak) : 0.003).toFixed(5));
   push('skin', p.skin || DEFAULT_SKIN);

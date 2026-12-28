@@ -198,74 +198,59 @@ export function findTopHitShapeIndex(shapes, px, py, fallbackDpr = 1, measureTex
 }
 
 /**
- * 微信截图式工具栏定位：
- * - 无选区时居中置顶于当前屏幕；
- * - 有选区时优先吸附在选框外部下方靠右，空间不足切外部上方，再不足切选框内部底部/顶部；
- * - 当 avoidPt（绘制/调整时的鼠标 CSS 坐标）逼近当前槽位时，自动切换到不遮挡鼠标的备选槽位。
+ * 当前屏可用边界：优先工作区（避开任务栏），无 work 数据（旧数据/非 Windows）
+ * 或 work 矩形不合法时回退整屏。work 与 monRectCss 同为 CSS 坐标。
+ */
+export function monitorWorkRect(monRectCss) {
+  const w = monRectCss && monRectCss.work;
+  if (w && Number.isFinite(w.left) && Number.isFinite(w.top) && w.width > 0 && w.height > 0) {
+    return { left: w.left, top: w.top, width: w.width, height: w.height };
+  }
+  return {
+    left: monRectCss.left, top: monRectCss.top,
+    width: monRectCss.width, height: monRectCss.height
+  };
+}
+
+/**
+ * 截图工具栏定位（fix3：全程保持屏幕下方，框选拖动中不吸附选区、不跳上方）：
+ * - 默认：当前屏工作区下方居中（避开任务栏），有无选区、框选拖动中/结束都一样；
+ * - 仅当选区覆盖下方居中工具栏时才避让：先试下方靠左/靠右（仍在屏幕下方），
+ *   都被覆盖才去工作区上方居中；上下都被覆盖（选区近全屏）保持下方居中
+ *   （拖动中工具栏 pointer-events 穿透，不挡框选）；
+ * - avoidPt（鼠标位置）不再参与定位：旧逻辑鼠标逼近下方槽位就切选区上方，
+ *   框选时工具栏来回跳。参数保留兼容调用方。
  */
 export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt = null, gap = 10) {
   const margin = 8;
   const bw = Math.max(1, Number(barSize && barSize.width) || 460);
   const bh = Math.max(1, Number(barSize && barSize.height) || 44);
-  const minX = monRectCss.left + margin;
-  const maxX = Math.max(minX, monRectCss.left + monRectCss.width - bw - margin);
-  const minY = monRectCss.top + margin;
-  const maxY = Math.max(minY, monRectCss.top + monRectCss.height - bh - margin);
+  const bounds = monitorWorkRect(monRectCss);
+  const minX = bounds.left + margin;
+  const maxX = Math.max(minX, bounds.left + bounds.width - bw - margin);
+  const minY = bounds.top + margin;
+  const maxY = Math.max(minY, bounds.top + bounds.height - bh - margin);
   const clampX = x => Math.round(Math.max(minX, Math.min(maxX, x)));
   const clampY = y => Math.round(Math.max(minY, Math.min(maxY, y)));
-
-  if (!selRectCss) {
-    return {
-      left: clampX(monRectCss.left + (monRectCss.width - bw) * 0.5),
-      top: clampY(monRectCss.top + 12),
-      slot: 'default-top'
-    };
-  }
-
-  const rightX = clampX(selRectCss.right - bw);
-  const leftX = clampX(selRectCss.left);
-  const bottomOutY = selRectCss.bottom + gap;
-  const topOutY = selRectCss.top - bh - gap;
-  const bottomInY = clampY(selRectCss.bottom - bh - gap);
-  const topInY = clampY(selRectCss.top + gap);
-
-  const candidates = [];
-  if (bottomOutY <= maxY) candidates.push({ left: rightX, top: Math.round(bottomOutY), slot: 'outside-bottom' });
-  if (topOutY >= minY) candidates.push({ left: rightX, top: Math.round(topOutY), slot: 'outside-top' });
-  candidates.push({ left: rightX, top: bottomInY, slot: 'inside-bottom' });
-  candidates.push({ left: rightX, top: topInY, slot: 'inside-top' });
-  if (leftX !== rightX) {
-    if (bottomOutY <= maxY) candidates.push({ left: leftX, top: Math.round(bottomOutY), slot: 'outside-bottom-left' });
-    if (topOutY >= minY) candidates.push({ left: leftX, top: Math.round(topOutY), slot: 'outside-top-left' });
-    candidates.push({ left: leftX, top: bottomInY, slot: 'inside-bottom-left' });
-    candidates.push({ left: leftX, top: topInY, slot: 'inside-top-left' });
-  }
-
-  if (!avoidPt || !Number.isFinite(avoidPt.x) || !Number.isFinite(avoidPt.y)) {
-    return candidates[0];
-  }
-
-  const pad = 26;
-  const isNear = c => (
-    avoidPt.x >= c.left - pad && avoidPt.x <= c.left + bw + pad
-    && avoidPt.y >= c.top - pad && avoidPt.y <= c.top + bh + pad
+  const bottomY = clampY(bounds.top + bounds.height - bh - 12);
+  const centerX = clampX(bounds.left + (bounds.width - bw) * 0.5);
+  const home = { left: centerX, top: bottomY, slot: 'default-bottom' };
+  if (!selRectCss || !(selRectCss.width > 0) || !(selRectCss.height > 0)) return home;
+  const overlapsSel = c => !(
+    c.left + bw <= selRectCss.left || c.left >= selRectCss.right
+    || c.top + bh <= selRectCss.top || c.top >= selRectCss.bottom
   );
-
-  // 如果首选位置不遮挡鼠标，直接用首选；否则挑第一个不遮挡鼠标的备选位
-  for (const c of candidates) {
-    if (!isNear(c)) return c;
+  if (!overlapsSel(home)) return home;
+  // 选区覆盖下方居中：先在下方横向避让（靠左/靠右），仍保持屏幕下方
+  for (const c of [
+    { left: minX, top: bottomY, slot: 'bottom-left' },
+    { left: maxX, top: bottomY, slot: 'bottom-right' },
+  ]) {
+    if (!overlapsSel(c)) return c;
   }
-  // 全部都较近时（极端小屏/大框），选择中心点离鼠标最远的槽位
-  let best = candidates[0];
-  let bestDist = -1;
-  for (const c of candidates) {
-    const d = Math.hypot((c.left + bw * 0.5) - avoidPt.x, (c.top + bh * 0.5) - avoidPt.y);
-    if (d > bestDist) {
-      bestDist = d;
-      best = c;
-    }
-  }
-  return best;
+  // 下方整行都被覆盖：去工作区上方居中；上方也被覆盖则保持下方（穿透不挡框选）
+  const topHome = { left: centerX, top: clampY(bounds.top + 12), slot: 'avoid-top' };
+  return overlapsSel(topHome) ? home : topHome;
 }
 
 /**
@@ -322,15 +307,17 @@ export function pickActiveMonitorRect(monitors, selRectCss, avoidPt, fallbackMon
 export function computeOverlayHintPosition(hintSize, monRectCss, avoidRects = [], preferred = 'bottom', pad = 8) {
   const hw = Math.max(40, Number(hintSize && hintSize.width) || 240);
   const hh = Math.max(18, Number(hintSize && hintSize.height) || 28);
-  const cx = Math.round(monRectCss.left + monRectCss.width * 0.5);
-  const minY = monRectCss.top + 8;
-  const maxY = Math.max(minY, monRectCss.top + monRectCss.height - hh - 8);
+  // 提示条同样钳制在工作区内（避开任务栏），无 work 数据回退整屏
+  const bounds = monitorWorkRect(monRectCss);
+  const cx = Math.round(bounds.left + bounds.width * 0.5);
+  const minY = bounds.top + 8;
+  const maxY = Math.max(minY, bounds.top + bounds.height - hh - 8);
   const clampY = y => Math.round(Math.max(minY, Math.min(maxY, y)));
 
-  const bottomTop = clampY(monRectCss.top + monRectCss.height - hh - 12);
-  const topTop = clampY(monRectCss.top + 12);
-  const toastTop = clampY(monRectCss.top + 64);
-  const aboveBottomTop = clampY(monRectCss.top + monRectCss.height - hh - 64);
+  const bottomTop = clampY(bounds.top + bounds.height - hh - 12);
+  const topTop = clampY(bounds.top + 12);
+  const toastTop = clampY(bounds.top + 64);
+  const aboveBottomTop = clampY(bounds.top + bounds.height - hh - 64);
 
   const candidatesY = preferred === 'top'
     ? [toastTop, topTop, bottomTop, aboveBottomTop]
@@ -369,5 +356,5 @@ export function computeOverlayHintPosition(hintSize, monRectCss, avoidRects = []
       bestY = ty;
     }
   }
-  return { left: cx, top: bestY, hidden: preferred === 'bottom' && bestArea > 0 && monRectCss.height < 180 };
+  return { left: cx, top: bestY, hidden: preferred === 'bottom' && bestArea > 0 && bounds.height < 180 };
 }

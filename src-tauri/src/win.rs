@@ -6,6 +6,11 @@ use std::sync::{mpsc, OnceLock};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::zorder_logic::{
+    classify_above, is_z_exempt_class, is_z_yield_overlay_class, summarize_above, z_decision,
+    AboveKind, ZAction, ZState,
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct ForegroundInfo {
     pub rect: (f64, f64, f64, f64),
@@ -156,6 +161,8 @@ extern "system" {
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn GetDC(hwnd: isize) -> isize;
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    fn GetIconInfo(h_icon: isize, info: *mut IconInfo) -> i32;
+    fn DestroyIcon(h_icon: isize) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetWinEventHook(
         event_min: u32,
@@ -195,6 +202,7 @@ extern "system" {
     fn DeleteObject(obj: isize) -> i32;
     fn DeleteDC(hdc: isize) -> i32;
     fn GetDIBits(hdc: isize, bmp: isize, start: u32, lines: u32, bits: *mut u8, bmi: *mut BitmapInfo, usage: u32) -> i32;
+    fn GetObjectW(obj: isize, size: i32, buf: *mut std::ffi::c_void) -> i32;
 }
 
 #[repr(C)]
@@ -221,6 +229,13 @@ extern "system" {
         token: isize,
         ppsz_path: *mut *mut u16,
     ) -> i32;
+    fn SHGetFileInfoW(
+        path: *const u16,
+        file_attributes: u32,
+        info: *mut ShFileInfoW,
+        info_size: u32,
+        flags: u32,
+    ) -> usize;
     fn SHChangeNotify(
         w_event_id: i32,
         u_flags: u32,
@@ -232,6 +247,8 @@ extern "system" {
 #[link(name = "ole32")]
 extern "system" {
     fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    fn CoInitializeEx(reserved: *const std::ffi::c_void, co_init: u32) -> i32;
+    fn CoUninitialize();
 }
 
 #[link(name = "advapi32")]
@@ -278,6 +295,282 @@ pub fn shell_open(target: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("ShellExecuteW 返回 {}", ret as isize))
+    }
+}
+
+
+// ---------- 圆环真图标：SHGetFileInfoW 提取（lnk/exe/文件夹/.url 通吃） ----------
+
+#[repr(C)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: isize,
+    hbm_color: isize,
+}
+
+#[repr(C)]
+struct ShFileInfoW {
+    h_icon: isize,
+    i_icon: i32,
+    dw_attributes: u32,
+    sz_display_name: [u16; 260],
+    sz_type_name: [u16; 80],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapObj {
+    bm_type: i32,
+    bm_width: i32,
+    bm_height: i32,
+    bm_width_bytes: i32,
+    bm_planes: u16,
+    bm_bits_pixel: u16,
+    bm_bits: *mut std::ffi::c_void,
+}
+
+const SHGFI_ICON: u32 = 0x0000_0100;
+const SHGFI_LARGEICON: u32 = 0x0000_0000;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+pub const PATH_ICON_SIZE: u32 = 32;
+
+/// 把 HICON 的颜色位图读成 RGBA（直通 alpha），统一缩放为 32x32。
+/// 现代图标自带 alpha；老图标 alpha 全 0 时用 1bpp 掩膜（1=透明）补 alpha。
+unsafe fn hicon_to_rgba32(h_icon: isize) -> Option<Vec<u8>> {
+    let mut info = IconInfo {
+        f_icon: 0,
+        x_hotspot: 0,
+        y_hotspot: 0,
+        hbm_mask: 0,
+        hbm_color: 0,
+    };
+    if GetIconInfo(h_icon, &mut info) == 0 {
+        return None;
+    }
+    // GetIconInfo 给的两个位图归调用方释放，任何出口都要删
+    let cleanup = |info: &IconInfo| {
+        if info.hbm_mask != 0 {
+            DeleteObject(info.hbm_mask);
+        }
+        if info.hbm_color != 0 {
+            DeleteObject(info.hbm_color);
+        }
+    };
+    if info.hbm_color == 0 {
+        cleanup(&info);
+        return None;
+    }
+    let mut bmp = BitmapObj::default();
+    if GetObjectW(
+        info.hbm_color,
+        std::mem::size_of::<BitmapObj>() as i32,
+        &mut bmp as *mut BitmapObj as *mut std::ffi::c_void,
+    ) == 0
+        || bmp.bm_width < 1
+        || bmp.bm_height < 1
+        || bmp.bm_width > 256
+        || bmp.bm_height > 256
+    {
+        cleanup(&info);
+        return None;
+    }
+    let (sw, sh) = (bmp.bm_width as usize, bmp.bm_height as usize);
+    let hdc = GetDC(0);
+    if hdc == 0 {
+        cleanup(&info);
+        return None;
+    }
+    let mut bgra = vec![0u8; sw * sh * 4];
+    let mut bi = BitmapInfo {
+        header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: bmp.bm_width,
+            bi_height: -bmp.bm_height,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (sw * sh * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        colors: [0; 3],
+    };
+    let lines = GetDIBits(
+        hdc,
+        info.hbm_color,
+        0,
+        sh as u32,
+        bgra.as_mut_ptr(),
+        &mut bi,
+        DIB_RGB_COLORS,
+    );
+    if lines != sh as i32 {
+        ReleaseDC(0, hdc);
+        cleanup(&info);
+        return None;
+    }
+    let mut rgba = vec![0u8; sw * sh * 4];
+    let mut any_alpha = false;
+    let mut any_rgb = false;
+    for i in 0..sw * sh {
+        rgba[i * 4] = bgra[i * 4 + 2];
+        rgba[i * 4 + 1] = bgra[i * 4 + 1];
+        rgba[i * 4 + 2] = bgra[i * 4];
+        rgba[i * 4 + 3] = bgra[i * 4 + 3];
+        if rgba[i * 4 + 3] > 0 {
+            any_alpha = true;
+        }
+        if rgba[i * 4] > 0 || rgba[i * 4 + 1] > 0 || rgba[i * 4 + 2] > 0 {
+            any_rgb = true;
+        }
+    }
+    if !any_alpha {
+        if !any_rgb {
+            // 整张全零 = 没有可用图标，交给前端矢量兜底
+            ReleaseDC(0, hdc);
+            cleanup(&info);
+            return None;
+        }
+        // 老式图标：alpha 全 0，用掩膜位图补（掩膜 1=透明、0=不透明）
+        let mut mask_applied = false;
+        if info.hbm_mask != 0 {
+            let mut mbmp = BitmapObj::default();
+            if GetObjectW(
+                info.hbm_mask,
+                std::mem::size_of::<BitmapObj>() as i32,
+                &mut mbmp as *mut BitmapObj as *mut std::ffi::c_void,
+            ) != 0
+                && mbmp.bm_width as usize == sw
+                && mbmp.bm_height as usize == sh
+            {
+                let stride = ((sw + 31) / 32) * 4;
+                let mut mask = vec![0u8; stride * sh];
+                let mut mbi = BitmapInfo {
+                    header: BitmapInfoHeader {
+                        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        bi_width: bmp.bm_width,
+                        bi_height: -bmp.bm_height,
+                        bi_planes: 1,
+                        bi_bit_count: 1,
+                        bi_compression: 0,
+                        bi_size_image: (stride * sh) as u32,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    colors: [0; 3],
+                };
+                if GetDIBits(
+                    hdc,
+                    info.hbm_mask,
+                    0,
+                    sh as u32,
+                    mask.as_mut_ptr(),
+                    &mut mbi,
+                    DIB_RGB_COLORS,
+                ) == sh as i32
+                {
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let byte = mask[y * stride + x / 8];
+                            let transparent = (byte >> (7 - (x % 8))) & 1 == 1;
+                            let i = (y * sw + x) * 4;
+                            rgba[i + 3] = if transparent { 0 } else { 255 };
+                            if transparent {
+                                rgba[i] = 0;
+                                rgba[i + 1] = 0;
+                                rgba[i + 2] = 0;
+                            }
+                        }
+                    }
+                    mask_applied = true;
+                }
+            }
+        }
+        if !mask_applied {
+            for i in 0..sw * sh {
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+    }
+    ReleaseDC(0, hdc);
+    cleanup(&info);
+    if sw == PATH_ICON_SIZE as usize && sh == PATH_ICON_SIZE as usize {
+        return Some(rgba);
+    }
+    // 双线性缩放（预乘 alpha 加权，避免透明区颜色渗出光晕）
+    let dw = PATH_ICON_SIZE as usize;
+    let mut out = vec![0u8; dw * dw * 4];
+    for dy in 0..dw {
+        let sy = ((dy as f32 + 0.5) * sh as f32 / dw as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for dx in 0..dw {
+            let sx = ((dx as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let corners = [
+                (x0, y0, (1.0 - fx) * (1.0 - fy)),
+                (x1, y0, fx * (1.0 - fy)),
+                (x0, y1, (1.0 - fx) * fy),
+                (x1, y1, fx * fy),
+            ];
+            let (mut acc_a, mut acc_r, mut acc_g, mut acc_b) = (0f32, 0f32, 0f32, 0f32);
+            for (cx, cy, w) in corners {
+                let i = (cy * sw + cx) * 4;
+                let a = rgba[i + 3] as f32;
+                acc_a += w * a;
+                acc_r += w * rgba[i] as f32 * a / 255.0;
+                acc_g += w * rgba[i + 1] as f32 * a / 255.0;
+                acc_b += w * rgba[i + 2] as f32 * a / 255.0;
+            }
+            let o = (dy * dw + dx) * 4;
+            if acc_a > 0.5 {
+                out[o] = (acc_r * 255.0 / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[o + 1] = (acc_g * 255.0 / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[o + 2] = (acc_b * 255.0 / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[o + 3] = acc_a.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 提取本地路径（文件/文件夹/.lnk/.url）的系统图标，返回 32x32 RGBA 字节。
+/// 路径不存在或提取失败返回 None，前端走矢量兜底。应在后台线程调用。
+pub fn path_icon_rgba(path: &str) -> Option<Vec<u8>> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // SHGetFileInfoW 可能走 shell 扩展，要求调用线程已初始化 COM；
+        // 已初始化（S_FALSE）或模式冲突时不配对 CoUninitialize
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+        let com_owned = hr == 0;
+        let mut info: ShFileInfoW = std::mem::zeroed();
+        let ret = SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut info,
+            std::mem::size_of::<ShFileInfoW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        let result = if ret != 0 && info.h_icon != 0 {
+            let rgba = hicon_to_rgba32(info.h_icon);
+            DestroyIcon(info.h_icon);
+            rgba
+        } else {
+            None
+        };
+        if com_owned {
+            CoUninitialize();
+        }
+        result
     }
 }
 
@@ -329,6 +622,7 @@ const DWMWA_CLOAKED: u32 = 14;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
+const WS_POPUP: i32 = 0x8000_0000u32 as i32;
 const WS_CAPTION: i32 = 0x00C00000;
 const WS_THICKFRAME: i32 = 0x0004_0000;
 const WS_EX_TOPMOST: i32 = 0x0000_0008;
@@ -1110,11 +1404,11 @@ fn place_just_above(pet_hwnd: isize, target_hwnd: isize) -> bool {
     true
 }
 
-/// 扫描桌宠是否与可见任务栏/预览缩略图重叠（忽略普通应用窗口，确保后台开浏览器时任务栏保护依然生效）
-fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool, bool) {
+/// 扫描桌宠是否与可见任务栏/预览缩略图重叠（忽略普通应用窗口，确保后台开浏览器时任务栏保护依然生效）。
+/// 让位浮层（开始菜单/预览/右键菜单等）在 scan_above_pet 里一并判定。
+fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool) {
     let mut intersects = false;
     let mut behind_taskbar = false;
-    let mut menu_above = false;
     let mut seen_pet = false;
     let mut cur = unsafe { GetTopWindow(0) };
     let mut steps = 0;
@@ -1123,9 +1417,7 @@ fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool, boo
             seen_pet = true;
         } else if unsafe { IsWindowVisible(cur) } != 0 {
             let cls = class_of(cur);
-            if cls == "#32768" && !seen_pet {
-                menu_above = true;
-            } else if is_taskbar_or_preview_class(&cls) && !is_cloaked(cur) {
+            if is_taskbar_or_preview_class(&cls) && !is_cloaked(cur) {
                 if let Some(cr) = visual_rect(cur) {
                     if rects_intersect(pet_r, &cr) {
                         intersects = true;
@@ -1139,7 +1431,7 @@ fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool, boo
         cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
         steps += 1;
     }
-    (intersects, behind_taskbar, menu_above)
+    (intersects, behind_taskbar)
 }
 
 fn set_notopmost_only(pet_hwnd: isize) {
@@ -1160,9 +1452,12 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
     if pet_hwnd == 0 || unsafe { IsWindow(pet_hwnd) } == 0 {
         return;
     }
+    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
     let dock = dock_target_of(pet_hwnd);
     if dock != 0 {
         if place_just_above(pet_hwnd, dock) {
+            // 吸附普通窗口时还要高于压在吸附窗口上的普通窗口（菜单/开始菜单除外）
+            ensure_above_taskbar_ex(pet_hwnd, guard, true);
             return;
         }
         set_dock_target(pet_hwnd, 0);
@@ -1171,29 +1466,128 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
         set_notopmost_only(pet_hwnd);
         return;
     }
-    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
     if guard {
         if let Some(pet_r) = visual_rect(pet_hwnd) {
-            let (intersects, _, _) = intersects_visible_taskbar(pet_hwnd, &pet_r);
+            let (intersects, _) = intersects_visible_taskbar(pet_hwnd, &pet_r);
             if intersects {
                 return;
             }
         }
     }
     set_notopmost_only(pet_hwnd);
+    // 降到普通层后立刻按普通层规则协调（高于普通窗口、低于菜单/面板），
+    // 不等下一轮巡检
+    ensure_above_taskbar_ex(pet_hwnd, guard, true);
 }
 
-/// 非全屏置顶模式下的 Z 序协调：
+/// 非全屏置顶模式下的 Z 序协调（决策表见 zorder_logic::z_decision）：
 /// 1. 拖拽途中不干扰层级（开始拖拽时已抬到普通层顶部，松手不强行沉底）；
 /// 2. 本显示器全屏时撤下 TOPMOST，不遮挡全屏应用；
-/// 3. 吸附在窗口上时：严格保持「仅高于该吸附窗口一层」；
-/// 4. 未吸附时若开启任务栏遮挡保护且与任务栏重叠：抬到任务栏之上（不受后台浏览器/IDE 影响）；
-/// 5. 其余情况仅确保不占 TOPMOST，遵循 Windows 标准普通窗口 Z 序（可正常拖放至窗口上，点击其他窗口自然覆盖）。
+/// 3. 吸附目标在 TOPMOST 层时精确贴在它正上方；
+/// 4. 开启任务栏遮挡保护且与任务栏重叠：抬到任务栏之上（不受后台浏览器/IDE 影响；
+///    开始菜单/任务栏预览/右键菜单等让位浮层在上方重叠时不抢 TOPMOST 盖浮层，
+///    落穿普通层抬升，浮层关闭后下一轮再压任务栏）；
+/// 5. 其余情况保持在普通窗口之上：网页右键/点击激活浏览器等普通窗口
+///    不得把桌宠压下去；只抬到普通层顶部或菜单/开始菜单/任务栏预览/
+///    设置面板正下方，不进 TOPMOST 层，对全屏与系统浮层仍让位。
 pub fn ensure_above_taskbar(pet_hwnd: isize, _panel_hwnd: Option<isize>, guard: bool) {
     ensure_above_taskbar_ex(pet_hwnd, guard, false);
 }
 
-fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, immediate: bool) {
+/// 扫描桌宠上方窗口：返回（是否有普通窗口压住桌宠，天花板窗口句柄，
+/// 是否有让位浮层在上方与桌宠重叠）。
+/// 天花板是必须让位的普通层窗口（右键菜单/开始菜单/任务栏预览/设置面板），
+/// 桌宠最多抬到它正下方；已在 TOPMOST 层的让位窗口不作天花板——
+/// 桌宠抬到普通层顶部（HWND_TOP）自然在它们之下。
+/// yield_above 不分层级：开始菜单/任务栏预览常在 TOPMOST 层，坐任务栏时
+/// 任务栏保护抢 TOPMOST 仍可能盖住它们（P1-2），须单独报给决策表让位；
+/// 只认与桌宠重叠的让位浮层类（排除任务栏本体）或 owned popup，
+/// 豁免类（提示/输入法等）与桌宠自身/特效覆盖层不算。
+fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool) {
+    let mut hwnds: Vec<isize> = Vec::new();
+    let mut kinds: Vec<AboveKind> = Vec::new();
+    let mut yield_above = false;
+    let mut cur = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
+    let mut steps = 0;
+    while cur != 0 && steps < 256 {
+        if unsafe { IsWindowVisible(cur) } != 0 && !is_cloaked(cur) {
+            let cls = class_of(cur);
+            let overlay = is_pet_overlay_hwnd(cur);
+            let topmost =
+                (unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
+            // 浏览器右键菜单/下拉框/模态对话框：WS_POPUP 且有 owner
+            let popup_owned = (unsafe { GetWindowLongW(cur, GWL_STYLE) } & WS_POPUP) != 0
+                && unsafe { GetWindow(cur, GW_OWNER) } != 0;
+            // 先按重叠分类，只有普通窗口候选才需要算矩形重叠
+            let mut kind =
+                classify_above(&cls, ours(cur), overlay, popup_owned, topmost, true);
+            if kind == AboveKind::Obscurer {
+                let overlaps = visual_rect(cur)
+                    .map(|cr| rects_intersect(pet_r, &cr))
+                    .unwrap_or(false);
+                if !overlaps {
+                    kind = AboveKind::Ignore;
+                }
+            }
+            if !yield_above
+                && !overlay
+                && !is_z_exempt_class(&cls)
+                && (is_z_yield_overlay_class(&cls) || popup_owned)
+            {
+                yield_above = visual_rect(cur)
+                    .map(|cr| rects_intersect(pet_r, &cr))
+                    .unwrap_or(false);
+            }
+            hwnds.push(cur);
+            kinds.push(kind);
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+        steps += 1;
+    }
+    let (obscurer, ceiling_idx) = summarize_above(&kinds);
+    (
+        obscurer,
+        ceiling_idx.map(|i| hwnds[i]).unwrap_or(0),
+        yield_above,
+    )
+}
+
+/// 把桌宠抬到普通窗口层顶部（insert_after=HWND_TOP）或天花板窗口正下方。
+/// 不进 TOPMOST 层：开始菜单/任务栏预览/原生菜单（TOPMOST 层）仍在桌宠之上。
+fn raise_normal_layer(pet_hwnd: isize, insert_after: isize, has_topmost: bool) {
+    // 已紧贴天花板正下方（跳过自身覆盖层）且不在 TOPMOST 层：零调用防巡检刷屏，
+    // 交错情形（遮挡窗口在天花板之上）下每轮重复插入只会闪烁
+    if insert_after != HWND_TOP && !has_topmost {
+        let mut next = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
+        let mut steps = 0;
+        while next != 0 && is_pet_overlay_hwnd(next) && steps < 16 {
+            next = unsafe { GetWindow(next, GW_HWNDPREV) };
+            steps += 1;
+        }
+        if next == insert_after {
+            return;
+        }
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        if has_topmost {
+            SetWindowPos(pet_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+        SetWindowPos(pet_hwnd, insert_after, 0, 0, 0, 0, flags);
+        // 特效层（圆环菜单）、飞袜层与截图覆盖层仍保持在桌宠之上
+        for overlay in [
+            SOCK_HWND.load(Ordering::Relaxed),
+            FX_HWND.load(Ordering::Relaxed),
+            SHOT_HWND.load(Ordering::Relaxed),
+        ] {
+            if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
+                sync_window_topmost(overlay);
+            }
+        }
+    }
+}
+
+fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
@@ -1203,32 +1597,59 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, immediate: bool) {
     let ex_style = unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) };
     let has_topmost = (ex_style & WS_EX_TOPMOST) != 0;
 
-    if is_pet_monitor_fullscreen(pet_hwnd) {
-        if has_topmost {
-            set_notopmost_only(pet_hwnd);
-        }
-        return;
-    }
-
-    let dock = dock_target_of(pet_hwnd);
-    if dock != 0 {
-        if place_just_above(pet_hwnd, dock) {
-            return;
-        }
+    // 吸附目标失效（关闭/隐藏/最小化/换桌面）先清掉，避免拿旧句柄判层级
+    let mut dock = dock_target_of(pet_hwnd);
+    if dock != 0
+        && (unsafe { IsWindow(dock) } == 0
+            || unsafe { IsWindowVisible(dock) } == 0
+            || unsafe { IsIconic(dock) } != 0
+            || is_cloaked(dock))
+    {
         set_dock_target(pet_hwnd, 0);
+        dock = 0;
     }
+    let dock_topmost = dock != 0
+        && (unsafe { GetWindowLongW(dock, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
 
     let Some(pet_r) = visual_rect(pet_hwnd) else {
         return;
     };
-    let (intersects, behind_taskbar, menu_above) = intersects_visible_taskbar(pet_hwnd, &pet_r);
-    if guard && intersects {
-        if !menu_above && (!has_topmost || behind_taskbar) {
-            let throttle = if immediate || !has_topmost || behind_taskbar { 0 } else { 40 };
-            raise_topmost_pair_ex(pet_hwnd, throttle, false);
+    let (intersects, behind_taskbar) = intersects_visible_taskbar(pet_hwnd, &pet_r);
+    let (obscurer_above, ceiling_hwnd, yield_above) = scan_above_pet(pet_hwnd, &pet_r);
+
+    let state = ZState {
+        dragging: false, // 上面已提前返回
+        fullscreen_same_monitor: is_pet_monitor_fullscreen(pet_hwnd),
+        dock_topmost,
+        taskbar_guard: guard,
+        taskbar_intersects: intersects,
+        behind_taskbar,
+        yield_above,
+        has_topmost,
+        obscurer_above,
+        ceiling_above: ceiling_hwnd != 0,
+    };
+    match z_decision(&state) {
+        ZAction::None => {}
+        ZAction::DemoteOnly => {
+            if has_topmost {
+                set_notopmost_only(pet_hwnd);
+            }
         }
-    } else if has_topmost {
-        set_notopmost_only(pet_hwnd);
+        ZAction::JustAboveDock => {
+            if !place_just_above(pet_hwnd, dock) {
+                set_dock_target(pet_hwnd, 0);
+            }
+        }
+        ZAction::RaiseTopmostTaskbar => {
+            raise_topmost_pair_ex(pet_hwnd, 0, false);
+        }
+        ZAction::RaiseNormalTop => {
+            raise_normal_layer(pet_hwnd, HWND_TOP, has_topmost);
+        }
+        ZAction::RaiseBelowCeiling => {
+            raise_normal_layer(pet_hwnd, ceiling_hwnd, has_topmost);
+        }
     }
 }
 

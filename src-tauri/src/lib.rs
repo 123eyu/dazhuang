@@ -2,6 +2,9 @@
 mod characters;
 mod config;
 mod updater;
+// 非全屏置顶 Z 序决策纯逻辑（win.rs 使用；其他平台仅编译不调用）
+#[allow(dead_code)]
+mod zorder_logic;
 
 #[cfg(windows)]
 #[path = "win.rs"]
@@ -2619,7 +2622,10 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
 fn take_shot_data(window: WebviewWindow, state: State<AppState>) -> Option<serde_json::Value> {
     let monitors: Vec<serde_json::Value> = collect_monitors_cached(&window, Some(&state))
         .into_iter()
-        .map(|m| serde_json::json!({ "x": m.x, "y": m.y, "w": m.w, "h": m.h }))
+        .map(|m| serde_json::json!({
+            "x": m.x, "y": m.y, "w": m.w, "h": m.h,
+            "work_x": m.work_x, "work_y": m.work_y, "work_w": m.work_w, "work_h": m.work_h
+        }))
         .collect();
     state.shot.lock().ok().and_then(|s| {
         s.as_ref().map(|d| {
@@ -2793,6 +2799,44 @@ fn open_path(path: String) -> Result<(), String> {
     {
         let _ = p;
         Err("当前平台不支持".to_string())
+    }
+}
+
+/// 圆环真图标：提取本地路径的系统图标（Windows SHGetFileInfoW，lnk/exe/文件夹/.url），
+/// 返回 { w: 32, h: 32, rgba: number[] }；非 Windows / 网址 / 路径不存在 / 提取失败返回 null，
+/// 前端走矢量兜底。提取可能碰磁盘/网络盘，放后台线程不堵主线程。
+#[tauri::command]
+async fn get_path_icon(path: String) -> Option<serde_json::Value> {
+    let p = path.trim().to_string();
+    if p.is_empty()
+        || p.chars().count() > 8192
+        || p.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+    {
+        return None;
+    }
+    let lower = p.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let rgba = tauri::async_runtime::spawn_blocking(move || platform::path_icon_rgba(&p))
+            .await
+            .ok()
+            .flatten()?;
+        if rgba.len() != (platform::PATH_ICON_SIZE * platform::PATH_ICON_SIZE * 4) as usize {
+            return None;
+        }
+        Some(serde_json::json!({
+            "w": platform::PATH_ICON_SIZE,
+            "h": platform::PATH_ICON_SIZE,
+            "rgba": rgba
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        None
     }
 }
 
@@ -3983,6 +4027,7 @@ pub fn run() {
             close_shot,
             open_path,
             pick_path,
+            get_path_icon,
             save_shot_file,
             copy_image,
             set_summon_menu,

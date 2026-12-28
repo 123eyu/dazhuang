@@ -77,13 +77,33 @@ function activeMonCssRect(selRectCss = null, avoidPt = null) {
     height: shot.monH * sy
   };
   const mons = Array.isArray(shot.monitors) && shot.monitors.length
-    ? shot.monitors.map(m => ({
-        left: (m.x - shot.x) * sx,
-        top: (m.y - shot.y) * sy,
-        width: m.w * sx,
-        height: m.h * sy
-      }))
+    ? shot.monitors.map(m => {
+        const mon = {
+          left: (m.x - shot.x) * sx,
+          top: (m.y - shot.y) * sy,
+          width: m.w * sx,
+          height: m.h * sy
+        };
+        // 工作区（避开任务栏）：旧数据无 work_* 时不带 work，定位层回退整屏
+        if (Number.isFinite(m.work_x) && Number.isFinite(m.work_y) && m.work_w > 0 && m.work_h > 0) {
+          mon.work = {
+            left: (m.work_x - shot.x) * sx,
+            top: (m.work_y - shot.y) * sy,
+            width: m.work_w * sx,
+            height: m.work_h * sy
+          };
+        }
+        return mon;
+      })
     : [fallbackMon];
+  // fallbackMon 本身不带 work：与 monitors 中同矩形的那块对上时借它的工作区，
+  // 免得光标/选区落在所有屏外回退时工具栏又压到任务栏上
+  if (!fallbackMon.work) {
+    const same = mons.find(m => m.work
+      && Math.abs(m.left - fallbackMon.left) < 1 && Math.abs(m.top - fallbackMon.top) < 1
+      && Math.abs(m.width - fallbackMon.width) < 1 && Math.abs(m.height - fallbackMon.height) < 1);
+    if (same) fallbackMon.work = same.work;
+  }
   return pickActiveMonitorRect(mons, selRectCss, avoidPt, fallbackMon);
 }
 
@@ -113,10 +133,12 @@ function positionUI(avoidPt = null) {
     const pos = computeToolbarPosition(sr, { width: bw, height: bh }, mon, avoidPt, 10);
     bar.style.left = pos.left + 'px';
     bar.style.top = pos.top + 'px';
+    // CSS 初始 visibility:hidden 防左上角闪烁；首次定位完成才显示
+    bar.style.visibility = 'visible';
     avoidRects.push({ left: pos.left, top: pos.top, width: bw, height: bh });
     const pop = document.getElementById('sizePop');
     if (pop) {
-      const below = pos.top < mon.top + 84;
+      const below = pos.top < (mon.work ? mon.work.top : mon.top) + 84;
       pop.classList.toggle('below', below);
       if (!pop.hidden) {
         const pr = pop.getBoundingClientRect();
@@ -234,6 +256,8 @@ async function loadShot() {
         continue;
       }
       if (data.seq) lastShotSeq = data.seq;
+      const barEl = document.getElementById('bar');
+      if (barEl) barEl.style.visibility = 'hidden';
       if (activeTextCancel) activeTextCancel();
       shapes = [];
       undoStack = [];

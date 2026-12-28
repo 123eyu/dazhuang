@@ -251,6 +251,12 @@ export const bridge = {
     try { return await TAURI.core.invoke('pick_path', { kind }); } catch (e) { return null; }
   },
 
+  // 圆环真图标：{ w, h, rgba } 或 null（非 Windows/网址/提取失败），前端矢量兜底
+  async getPathIcon(path) {
+    if (!hasTauri) return null;
+    try { return await TAURI.core.invoke('get_path_icon', { path }); } catch (e) { return null; }
+  },
+
   // ---------- 截图 ----------
   async startShot() {
     if (!hasTauri) return false;
