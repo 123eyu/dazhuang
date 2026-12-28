@@ -148,6 +148,34 @@ export function cleanUneditedDefaultTearsCfg(cfg) {
   return out;
 }
 /**
+ * 默认提醒牌（fix6）：remindBoard 绑定动作若没配 board 选区（如小黄人大笑只有
+ * 挠头），助手里看不到牌、运行时提醒切过去也无牌可举、提醒文字丢失。
+ * 与默认泪珠同口径：助手给该动作补虚拟提醒牌选区（触发=提醒时，头顶默认框，
+ * 预览常显例牌可拖调位置，编辑后实化进包）；运行时提醒有文字且动作无任何
+ * board 选区时按同一默认框兜底绘制。用户删牌/清特效写入 noDefaultBoard
+ * 或把牌关掉（enabled:false 的 board 选区仍在）即真关，不再补/兜底。
+ * 手动新增 board 选区的默认触发仍为 always（既有口径，不在此改）。
+ */
+export function defaultBoardRegion() {
+  return {
+    enabled: true, mode: 'board', trigger: 'remind', alwaysOn: false,
+    amp: 6, period: 3, angle: 0, box: [0.16, 0.02, 0.84, 0.24], defaultFx: true,
+  };
+}
+export function withDefaultBoardRegion(regions, remindBound = false, optOut = false) {
+  const regs = Array.isArray(regions) ? regions : [];
+  if (!remindBound || optOut || regs.length >= 16) return regs;
+  if (regs.some(r => r && r.mode === 'board')) return regs;
+  return [...regs, defaultBoardRegion()];
+}
+/** 运行时兜底牌：无 board 选区（含关掉的也算有，不兜底）且未 opt-out/整组关闭时返回默认选区。 */
+export function fallbackBoardRegion(rawRegions, cfg) {
+  if (cfg && (cfg.enabled === false || cfg.noDefaultBoard === true)) return null;
+  const regs = Array.isArray(rawRegions) ? rawRegions : [];
+  if (regs.some(r => r && r.mode === 'board')) return null;
+  return defaultBoardRegion();
+}
+/**
  * 特效选区此刻是否显示。state 为布尔信号表（事件未过期/状态进行中均为 true，
  * 另含 legacy 信号 dizzy/bubbles/notes/dust/board/hearts/sweat/zzz）。
  * 老包兼容：无 trigger 且非新特效时完全按旧逻辑（alwaysOn 或旧信号），

@@ -1124,22 +1124,31 @@ await test('回归测试：截图橡皮擦逐个删除命中、画笔大小预�
   const mon = { left: 0, top: 0, width: 1280, height: 720 };
   const barSize = { width: 560, height: 42 };
   const midSel = { left: 200, top: 150, right: 860, bottom: 520, width: 660, height: 370 };
-  // fix3：框选全程工具栏保持屏幕下方居中，不吸附选区
+  // fix6：有选区吸附选区下方跟随（纠正 fix3 恒屏幕下方）；无选区才屏幕下方居中
   const posBottom = computeToolbarPosition(midSel, barSize, mon, null, 10);
-  assert.strictEqual(posBottom.slot, 'default-bottom');
-  assert.strictEqual(posBottom.top, 720 - 42 - 12);
+  assert.strictEqual(posBottom.slot, 'sel-bottom');
+  assert.strictEqual(posBottom.top, 520 + 10);
+  assert.strictEqual(posBottom.left, 860 - 560);
+  const posHome = computeToolbarPosition(null, barSize, mon, null, 10);
+  assert.strictEqual(posHome.slot, 'default-bottom');
+  assert.strictEqual(posHome.top, 720 - 42 - 12);
 
-  // 鼠标靠近工具栏也不跳选区上方（旧躲避逻辑已移除）
+  // 鼠标靠近工具栏也不跳选区上方（躲避逻辑已移除，位置只由选区决定）
   const posDodged = computeToolbarPosition(midSel, barSize, mon, { x: posBottom.left + 80, y: posBottom.top + 10 }, 10);
-  assert.strictEqual(posDodged.slot, 'default-bottom');
+  assert.strictEqual(posDodged.slot, 'sel-bottom');
   assert.strictEqual(posDodged.top, posBottom.top);
+  assert.strictEqual(posDodged.left, posBottom.left);
 
-  // 全屏选框上下都覆盖：保持下方（拖动穿透不挡框选）
+  // 全屏选框上下都放不下：钳制屏内底部（拖动穿透不挡框选，结束可点）
   const fullSel = { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 };
-  assert.strictEqual(computeToolbarPosition(fullSel, barSize, mon, null, 10).slot, 'default-bottom');
-  // 选区覆盖整个下方行但上方空：避让到上方
+  const posFull = computeToolbarPosition(fullSel, barSize, mon, null, 10);
+  assert.strictEqual(posFull.slot, 'sel-clamped');
+  assert.strictEqual(posFull.top, 720 - 42 - 8);
+  // 选区贴屏底下方放不下但上方空：改到选区上方
   const coverBottom = { left: 0, top: 500, right: 1280, bottom: 720, width: 1280, height: 220 };
-  assert.strictEqual(computeToolbarPosition(coverBottom, barSize, mon, null, 10).slot, 'avoid-top');
+  const posAbove = computeToolbarPosition(coverBottom, barSize, mon, null, 10);
+  assert.strictEqual(posAbove.slot, 'sel-top');
+  assert.strictEqual(posAbove.top, 500 - 10 - 42);
 
   const shotHtml = fs.readFileSync(path.join(root, 'src/shot.html'), 'utf8');
   assert.ok(shotHtml.includes('data-tool="eraser"') && shotHtml.includes('id="sizePop"'),
@@ -2004,15 +2013,21 @@ await test('Dev.39: 无 micro 选框零旧版特效、dazhuang 显式迁移、al
   eng.act = 'idle'; eng.actT0 = 0;
   eng.actionFrames = new Map([['idle', [{ idx: 0, canvas: baseImg, ax: 64, ay: 100, s: 1, w: 128, h: 128 }]]]);
 
-  // Case A: 无 micro 选框，即使 notes/bubbles/fx/board 全有数据也零绘制
+  // Case A: 无 micro 选框，notes/bubbles/fx 旧数据零绘制；
+  // 例外 fix6：提醒 board 有文字时按默认框兜底举牌（无 board 选区文字不丢失）
   eng.charSpec = { id: 't', actionMap: new Map([['idle', { id: 'idle', effects: {} }]]) };
   eng.notes = [{ x: 60, y: 20, t0: 0, life: 5 }];
   eng.bubbles = [{ ch: 'A', x: 60, y: 20, t0: 0 }];
   eng.fx = [{ kind: 'dust', x: 60, y: 100, t0: 0 }];
-  eng.board = { text: '测试标牌', t0: 0, dur: 10 };
+  eng.board = null;
   drawOps = 0;
   eng.render(1.0);
   assert.equal(drawOps, 0, '无 micro 选框时不应渲染任何内置旧版 FX');
+  eng.board = { text: '测试标牌', t0: 0, dur: 10 };
+  drawOps = 0;
+  eng.render(1.0);
+  assert.ok(drawOps > 0, 'fix6 提醒有文字无 board 选区时兜底举牌');
+  eng.board = null;
 
   // Case B: 有 notes micro 选框且 alwaysOn=false，无 notes 事件时不绘制
   eng.notes = [];
@@ -2158,12 +2173,13 @@ await test('Dev.41: isMicro* 全量导入检查、编辑器/运行态一致性�
   // 验证 microRegionsOf 逻辑无未定义引用：将 geometry.js 的 microRegionsOf 抽取验证或直接动态执行
   const fnMatch = geoSrc.match(/export function microRegionsOf\(cfg, actId = CS\.curActId\)\s*\{[\s\S]*?\n\}/);
   const cryMatch = geoSrc.match(/export function isCryBoundAction\([\s\S]*?\n\}/);
+  const boardMatch = geoSrc.match(/export function isRemindBoardBoundAction\([\s\S]*?\n\}/);
   const rawMatch = geoSrc.match(/function microRegionsOfRaw\(cfg\)\s*\{[\s\S]*?\n\}/);
-  assert.ok(fnMatch && cryMatch && rawMatch, '未找到 microRegionsOf');
-  const microRegionsOf = new Function('CS', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion',
-    `${cryMatch[0].replace(/^export\s+/, '')}\n${rawMatch[0]}\nreturn (${fnMatch[0].replace(/^export\s+/, '')})`)(
+  assert.ok(fnMatch && cryMatch && boardMatch && rawMatch, '未找到 microRegionsOf');
+  const microRegionsOf = new Function('CS', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'withDefaultBoardRegion',
+    `${cryMatch[0].replace(/^export\s+/, '')}\n${boardMatch[0].replace(/^export\s+/, '')}\n${rawMatch[0]}\nreturn (${fnMatch[0].replace(/^export\s+/, '')})`)(
     { curActId: 'huglegs', curSpec: { bindings: { cry: 'huglegs' } } },
-    fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion);
+    fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, fxMod.withDefaultBoardRegion);
   const parsed = microRegionsOf({
     regions: [
       { mode: 'typingBubbles', alwaysOn: true, amp: 8, period: 1.2, box: [0.1, 0.4, 0.9, 0.6] },
@@ -2206,11 +2222,12 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
     return m[0].replace(/^export\s+/, '');
   };
   const api = new Function(
-    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'isBuiltinDazhuang', 'currentFrameKey',
+    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'withDefaultBoardRegion', 'isBuiltinDazhuang', 'currentFrameKey',
     'MICRO_MOTION_BY_SKIN', 'MICRO_MOTION', 'legacySharedApplies', 'isLegacySharedEdit',
     [
       extractFn('effectiveMicroMotionCfg'),
       extractFn('isCryBoundAction'),
+      extractFn('isRemindBoardBoundAction'),
       geoSrc.match(/function microRegionsOfRaw\(cfg\)\s*\{[\s\S]*?\n\}/)[0],
       extractFn('microRegionsOf'),
       extractFn('isMicroPerFrameMode'),
@@ -2219,7 +2236,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
       'return { effectiveMicroMotionCfg, microRegionsOf, isMicroPerFrameMode, setMicroPerFrameMode, ensureEditableMicroCfg };'
     ].join('\n')
   )(
-    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, () => false, () => null,
+    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, fxMod.withDefaultBoardRegion, () => false, () => null,
     {}, {}, () => true, () => false
   );
 

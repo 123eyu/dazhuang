@@ -526,6 +526,7 @@ export async function finishBoxCreate(drag) {
       period: clamp(Number($('microPeriod')?.value) || prevReg.period || slot.period || 3, 0.3, 30), angle: boxAngle,
       box: [Math.round((x0 / mf.w) * 1000) / 1000, Math.round((y0 / mf.h) * 1000) / 1000,
         Math.round((x1 / mf.w) * 1000) / 1000, Math.round((y1 / mf.h) * 1000) / 1000] });
+    if (newMode === 'board') delete slot.noDefaultBoard;
     slot.enabled = true;
     syncMicroCompat(slot);
     CS.selectedBox = { kind: 'micro', index: slot.regions.length - 1 };
@@ -1880,7 +1881,8 @@ export function deleteSelectedBox() {
   if (CS.selectedBox.kind === 'micro') {
     const slot = ensureEditableMicroCfg(act, CS.curFrameIdx);
     const removed = slot.regions.splice(CS.selectedBox.index || 0, 1)[0];
-    if (!slot.regions.length) variantOverride(act, true).microMotion = { enabled: false };
+    if (removed && removed.mode === 'board') slot.noDefaultBoard = true;
+    if (!slot.regions.length) variantOverride(act, true).microMotion = { enabled: false, ...(slot.noDefaultBoard ? { noDefaultBoard: true } : {}) };
     else { slot.enabled = slot.regions.some(r => r.enabled !== false); syncMicroCompat(slot); }
     setToast(isMicroFxMode(removed && removed.mode) ? '已删除该特效选区' : '已删除该微动选区');
   } else if (CS.selectedBox.kind === 'eye') {
@@ -1983,7 +1985,8 @@ for (const id of ['chkMicroOn', 'microMode', 'microAmp', 'microPeriod', 'chkMicr
       if ($('chkMicroAlwaysOn').checked) $('fxTrigger').value = 'always';
       else if ($('fxTrigger').value === 'always') {
         const d = defaultFxTrigger($('microMode') ? $('microMode').value : '');
-        $('fxTrigger').value = d === 'always' ? 'pet' : d;
+        $('fxTrigger').value = d === 'always'
+          ? (($('microMode') && $('microMode').value === 'board') ? 'remind' : 'pet') : d;
       }
     }
     applyMicroInputs('micro');
@@ -2017,7 +2020,8 @@ $('btnClearMicro').onclick = () => {
     ? slot.regions[CS.selectedBox.index || 0] : null;
   const clearFx = selReg ? isMicroFxMode(selReg.mode) : (CS.editMode === 'fx');
   const kept = (slot.regions || []).filter(r => isMicroFxMode(r && r.mode) !== clearFx);
-  if (!kept.length) variantOverride(act, true).microMotion = { enabled: false };
+  if (clearFx) slot.noDefaultBoard = true;
+  if (!kept.length) variantOverride(act, true).microMotion = { enabled: false, ...(slot.noDefaultBoard ? { noDefaultBoard: true } : {}) };
   else {
     slot.regions = kept;
     slot.enabled = kept.some(r => r.enabled !== false);

@@ -52,22 +52,26 @@ const monTopBar = {
 eq(computeToolbarPosition(null, bar, monTopBar, null, 10).top, 48 + 1032 - 42 - 12,
   '顶部任务栏时默认置于工作区下方');
 const selTop = { left: 400, top: 48, right: 1200, bottom: 200, width: 800, height: 152 };
-// fix3：有选区/框选拖动中全程保持屏幕下方，不吸附选区、不因鼠标逼近跳上方
-eq(computeToolbarPosition(selTop, bar, monTopBar, null, 10).slot, 'default-bottom',
-  '有选区仍保持屏幕下方');
+// fix6：有选区吸附选区下方跟随（纠正 fix3 恒屏幕下方），鼠标逼近不跳上方
+const selTopPos = computeToolbarPosition(selTop, bar, monTopBar, null, 10);
+eq(selTopPos.slot, 'sel-bottom', '有选区吸附选区下方');
+eq(selTopPos.top, 200 + 10, '选区下方 top = bottom + gap');
+eq(selTopPos.left, 1200 - 560, '右缘对齐选区');
 const dodged = computeToolbarPosition(selTop, bar, monTopBar,
   { x: 900, y: 215 }, 10);
-eq(dodged.slot, 'default-bottom', '鼠标逼近也不跳上方');
-ok(dodged.top + bar.height <= 48 + 1032, '保持下方不进任务栏');
+eq(dodged.slot, 'sel-bottom', '鼠标逼近也不跳上方');
+eq(dodged.top, selTopPos.top, '鼠标位置不影响跟随位置');
+ok(dodged.top + bar.height <= 48 + 1032, '跟随位置不进任务栏');
 
-// 选区覆盖下方居中：先下方横向避让；覆盖整行才去上方（fix3 避让规则）
+// 选区贴任务栏下方放不下：改选区上方；无 work 时下方恰好放下仍在选区下方
 const selBottom = { left: 400, top: 700, right: 1200, bottom: 1020, width: 800, height: 320 };
 const posBottomSel = computeToolbarPosition(selBottom, bar, monTaskbar, null, 10);
-ok(posBottomSel.slot === 'bottom-left' || posBottomSel.slot === 'bottom-right',
-  '选区覆盖下方居中时横向避让仍在下方');
-ok(posBottomSel.top + bar.height <= 1032, '横向避让不压任务栏');
-eq(computeToolbarPosition(selBottom, bar, monPlain, null, 10).top, 1080 - 42 - 12,
-  '无 work 数据同样保持整屏下方');
+eq(posBottomSel.slot, 'sel-top', '下方放不下（贴任务栏）才去选区上方');
+eq(posBottomSel.top, 700 - 10 - 42, '上方 top 随选区 top');
+ok(posBottomSel.top + bar.height <= 1032, '上方不压任务栏');
+const posPlainSel = computeToolbarPosition(selBottom, bar, monPlain, null, 10);
+eq(posPlainSel.slot, 'sel-bottom', '无 work 数据下方恰好放下仍吸附选区下方');
+eq(posPlainSel.top, 1020 + 10, '无 work 数据 top = 选区 bottom + gap');
 
 // 左侧任务栏：工作区 left=64，默认居中按工作区算、左钳制不进任务栏
 const monLeftBar = {

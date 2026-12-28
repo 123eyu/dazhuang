@@ -71,14 +71,6 @@ export const S = {
   crop: null, cropAt: 0
 };
 
-// 懒帧暂停总同步：全屏/手动隐藏/自动隐藏/页面不可见任一成立就暂停 engine
-// 懒帧编译（setLazyPaused 由 engine 侧提供）。所有改 S.fullscreen/S.hidden/
-// S.autoHidden 的置位点与 visibilitychange 后都必须调一次，额外大壮窗口
-// 同样置位（不只主宠），否则全屏时额外窗口仍在编译帧白耗 CPU。
-export function syncLazyPause() {
-  engine.setLazyPaused(!!(S.fullscreen || S.hidden || S.autoHidden || document.hidden));
-}
-
 export const wall = () => Date.now() / 1000;
 export const now = () => performance.now() / 1000;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));

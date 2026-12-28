@@ -8,16 +8,12 @@ import { loadMediaFrames } from '../anim_decoder.js';
 import { buildClosedMap, buildClosedGroupsMap, resolveBlinkGroupTiming } from '../eyes.js';
 import { computeAutoFit } from '../matting.js';
 import { computeFrameLayout, projectFramePoint, projectNormPoint, computeEffectMetrics, resolveFxConfig } from '../shared/frame_layout.js';
-import { drawMicroFxRegion, fxRegionActive, isFxTrigger, isMicroOverlayFxMode, defaultTearParticlesSuppressed, isUneditedDefaultTearsRegion } from '../shared/micro_fx.js';
+import { drawMicroFxRegion, fxRegionActive, isFxTrigger, isMicroOverlayFxMode, defaultTearParticlesSuppressed, isUneditedDefaultTearsRegion, fallbackBoardRegion } from '../shared/micro_fx.js';
 import { perfParticleCount, perfParticleDensity } from '../shared/perf_mode.js';
 import { avoidPool } from '../shared/inst_dedup.js';
 import { resolveInteractSlot } from '../shared/interact_logic.js';
-import {
-  orderLazyActions, lazySliceBudget, estimateCompiledFrameBytes,
-  planEviction, shouldCompileLazyFrame, essentialLazyIds, capGlobalPad,
-  LAZY_RETAINED_CAP_BYTES, LAZY_IDLE_TIMEOUT_MS
-} from '../shared/lazy_frames.js';
 import { unionBoxes } from '../shared/android_crop.js';
+import { releaseCanvas, releaseCanvases, collectActionFrameCanvases, releaseCacheEntry } from '../shared/canvas_release.js';
 
 import {
   SWITCH_FADE, FX_DUR, BLINK_GAP, BLINK_DUR, BLINK_TYPING_GAP,
@@ -187,17 +183,6 @@ export class Engine {
     this.blinkT0 = 0;
     this.blinkDur = 0.26;
     this.blinkGroupStates = new Map();
-    // 多帧懒加载：load 只解每动作首帧，其余帧占位共享首帧 canvas，
-    // 空闲分片补齐（_lazyQueue）；换肤/换角色以 _loadGen 作废旧队列。
-    this._loadGen = 0;
-    this._lazyQueue = [];
-    this._lazyCtx = null;
-    this._lazyUrgentAct = null;
-    this._lazyScheduled = false;
-    this._actUsedAt = new Map();
-    this._lazyPendingActs = new Set();
-    this._lazyRunning = false;
-    this._lazyPaused = false; // setLazyPaused 门：暂停时只许当前动作补齐
     this.pendingBlink = false; // 淡化期内请求的眨眼顺延到淡化结束，不被吞
     this.lastBlinkFire = 0;
     this.nextBlink = nowSec() + rand(2.2, 6.2);
@@ -242,63 +227,10 @@ export class Engine {
     let feetY = Number.isFinite(Number(canvasCfg.feetY)) ? Number(canvasCfg.feetY) : Math.round(CH * 0.9);
     const staticOnly = !!charSpec.builtin;
 
-    // 首帧优先：每动作只解码第一个可用文件的首帧先行显示，其余帧
-    // （动态文件子帧 / 后续文件）生成占位条目，空闲时分片补齐。
-    // 帧多的包启动不再被全动作全帧解码+闭眼合成+编译阻塞。
-    const lazyGen = ++this._loadGen;
-    this._lazyQueue = [];
-    this._lazyCtx = null;
-    this._lazyUrgentAct = null;
-    this._lazyPendingActs = new Set();
     const missingFrames = [];
-    const entryMeta = (f, skinPose, fi) => ({
-      // 代理标记跟随实际生效文件：皮肤专属文件覆盖时只认覆盖项标记；
-      // 同名覆盖（如 webp->webp）未单独写 skinPose.file 时，也应继承 skinPose 的 noLegacyRef/proxySize
-      noLegacyRef: !!((skinPose && typeof skinPose.file === 'string' && skinPose.file.trim())
-        ? skinPose.noLegacyRef
-        : (skinPose && 'noLegacyRef' in skinPose ? skinPose.noLegacyRef : f.noLegacyRef)),
-      proxySize: Number((skinPose && typeof skinPose.file === 'string' && skinPose.file.trim())
-        ? skinPose.proxySize
-        : (skinPose && Number(skinPose.proxySize) > 0 ? skinPose.proxySize : f.proxySize)) || 0,
-      refSize: Array.isArray(f.refSize) ? f.refSize : null,
-      sourceFrameIdx: fi
-    });
-    const makeEntry = (act, f, skinPose, fi, mf, effFile, effDur) => {
-      const rawW = sourceWidth(mf.source);
-      const rawH = sourceHeight(mf.source);
-      const effRef = inferLegacyRefSize(effFile, rawW, rawH, f, skinPose);
-      const source = normalizeRefCanvas(mf.source, effRef);
-      const [ax, ay] = (Number.isFinite(f.ax) && Number.isFinite(f.ay))
-        ? normPt(source, f.ax, f.ay) : [f.ax, f.ay];
-      return {
-        source,
-        dur: mf.dur ?? effDur ?? act.frameDur ?? 0.24,
-        ax,
-        ay,
-        s: f.s,
-        rot: Number(f.rot) || 0,
-        flipX: !!f.flipX,
-        flipY: !!f.flipY,
-        ...entryMeta(f, skinPose, fi)
-      };
-    };
-    const makePlaceholder = (act, f, skinPose, fi, effDur, task) => ({
-      source: null,
-      pending: true,
-      lazyTask: task,
-      dur: effDur ?? act.frameDur ?? 0.24,
-      ax: f.ax,
-      ay: f.ay,
-      s: f.s,
-      rot: Number(f.rot) || 0,
-      flipX: !!f.flipX,
-      flipY: !!f.flipY,
-      ...entryMeta(f, skinPose, fi)
-    });
     const loadedActions = await Promise.all(charSpec.actions.map(async act => {
       const ovAct = (act.skinOverrides && act.skinOverrides[variantId]) || null;
       const frameEntries = [];
-      let firstReal = null;
       for (let fi = 0; fi < act.frames.length; fi++) {
         const f = act.frames[fi];
         const skinPose = fi === 0 ? ovAct
@@ -310,34 +242,34 @@ export class Engine {
         const urls = resolveAssetUrls(charSpec, variantId, effFile, urlOpts);
         const isBundledAsset = urls.length > 0 && /^(?:\.\.\/src\/)?assets\//i.test(String(urls[0] || ''));
         const frameStaticOnly = staticOnly && isBundledAsset;
-        if (!firstReal) {
-          const media = await loadMediaFrames(urls, effFile, { staticOnly: frameStaticOnly, firstOnly: true });
-          if (!media || !media.frames.length) { missingFrames.push(`${act.id}:${effFile}`); continue; }
-          const entry = makeEntry(act, f, skinPose, fi, media.frames[0], effFile, effDur);
-          frameEntries.push(entry);
-          firstReal = entry;
-          const total = Number(media.totalFrames) || 1;
-          if (total > 1 && typeof media.decodeRest === 'function') {
-            const task = {
-              kind: 'rest', actId: act.id, gen: lazyGen, decodeRest: media.decodeRest,
-              f, skinPose, fi, effFile, effDur, placeholders: []
-            };
-            for (let sub = 1; sub < total; sub++) {
-              const ph = makePlaceholder(act, f, skinPose, fi, effDur, task);
-              ph.dur = entry.dur;
-              ph.subIdx = sub;
-              task.placeholders.push(ph);
-              frameEntries.push(ph);
-            }
-          }
-        } else {
-          const task = {
-            kind: 'file', actId: act.id, gen: lazyGen, urls, effFile,
-            frameStaticOnly, f, skinPose, fi, effDur, placeholder: null, installedTotal: 0
-          };
-          const ph = makePlaceholder(act, f, skinPose, fi, effDur, task);
-          task.placeholder = ph;
-          frameEntries.push(ph);
+        const media = await loadMediaFrames(urls, effFile, { staticOnly: frameStaticOnly });
+        if (!media || !media.frames.length) { missingFrames.push(`${act.id}:${effFile}`); continue; }
+        for (const mf of media.frames) {
+          const rawW = sourceWidth(mf.source);
+          const rawH = sourceHeight(mf.source);
+          const effRef = inferLegacyRefSize(effFile, rawW, rawH, f, skinPose);
+          const source = normalizeRefCanvas(mf.source, effRef);
+          const [ax, ay] = (Number.isFinite(f.ax) && Number.isFinite(f.ay))
+            ? normPt(source, f.ax, f.ay) : [f.ax, f.ay];
+          frameEntries.push({
+            source,
+            dur: mf.dur ?? effDur ?? act.frameDur ?? 0.24,
+            ax,
+            ay,
+            s: f.s,
+            rot: Number(f.rot) || 0,
+            flipX: !!f.flipX,
+            flipY: !!f.flipY,
+            // 代理标记跟随实际生效文件：皮肤专属文件覆盖时只认覆盖项标记；
+            // 同名覆盖（如 webp->webp）未单独写 skinPose.file 时，也应继承 skinPose 的 noLegacyRef/proxySize
+            noLegacyRef: !!((skinPose && typeof skinPose.file === 'string' && skinPose.file.trim())
+              ? skinPose.noLegacyRef
+              : (skinPose && 'noLegacyRef' in skinPose ? skinPose.noLegacyRef : f.noLegacyRef)),
+            proxySize: Number((skinPose && typeof skinPose.file === 'string' && skinPose.file.trim())
+              ? skinPose.proxySize
+              : (skinPose && Number(skinPose.proxySize) > 0 ? skinPose.proxySize : f.proxySize)) || 0,
+            sourceFrameIdx: fi
+          });
         }
       }
       if (!frameEntries.length) return null;
@@ -456,8 +388,7 @@ export class Engine {
     for (const item of validActions) {
       const { act, frameEntries } = item;
       frameEntries.forEach((fe, idx) => {
-        // 占位帧暂借首帧 source 做眼框归一化（动态子帧同尺寸即精确值），补齐时重算
-        const boxes = mapEyeBoxes((fe && fe.source) || (frameEntries[0] && frameEntries[0].source), headEyeBoxes(act, idx));
+        const boxes = mapEyeBoxes(fe && fe.source, headEyeBoxes(act, idx));
         if (Array.isArray(boxes) && boxes.length) this.eyeBoxes.set(`${act.id}#${idx}`, boxes);
       });
     }
@@ -541,102 +472,74 @@ export class Engine {
     this._dragPadSeq = (this._dragPadSeq || 0) + 1;
     // 与 _mapHip 保持同一钳制区间 [0.05, 0.98]，避免脚底锚点低于画布 90% 时被强行抬高几像素
     this.hip = clamp(anchorY / CH, 0.05, 0.98);
+    // 旧皮肤编译帧先留引用，编译成功后显式释放 GPU 后备（仅断引用要等 GC，
+    // 换肤后 GPU/内存不立即回落）；加载失败抛错时旧皮肤仍可用、不释放
+    const oldFrameCanvases = collectActionFrameCanvases(this.actionFrames);
     this.sprites = new Map();
     this.closed = new Map();
     this.actionFrames = new Map();
     this.poseTransform = new Map();
 
     let rawCW = 1, rawCH = 1;
-    const tablePoseFor = act => (charSpec.builtin && charSpec.id === 'dazhuang'
-      && legacySharedApplies(act) === false)
-      ? ((POSE_LAYOUT_BY_SKIN[act.id] && POSE_LAYOUT_BY_SKIN[act.id][variantId])
-        || POSE_LAYOUT[act.id] || null)
-      : ((charSpec.builtin && charSpec.id === 'dazhuang' && POSE_LAYOUT_BY_SKIN[act.id]
-        && !isLegacySharedEdit(act))
-        ? POSE_LAYOUT_BY_SKIN[act.id][variantId] : null);
-    const pendingFitCache = new Map();
-    // 单帧布局解析：首帧与后台补齐帧共用同一口径。占位帧 iw/ih 按
-    // proxySize/refSize/首帧尺寸估算（动态子帧与首帧同尺寸即精确值），
-    // 补边 pad 据此预留；补齐时以真实尺寸重算该帧 transform。
-    const resolveFrame = (act, fe, idx, firstSrc, updateRaw = true) => {
+    const resolvedItems = validActions.map(item => {
+      const { act, frameEntries, closedImg } = item;
       const ovPose = variantOv(act);
-      const tablePose = tablePoseFor(act);
-      let iw, ih;
-      if (fe.source) {
-        iw = sourceWidth(fe.source);
-        ih = sourceHeight(fe.source);
-      } else if (fe.proxySize > 0) {
-        iw = ih = fe.proxySize;
-      } else if (Array.isArray(fe.refSize) && fe.refSize[0] > 0 && fe.refSize[1] > 0) {
-        iw = Math.round(fe.refSize[0]);
-        ih = Math.round(fe.refSize[1]);
-      } else {
-        iw = sourceWidth(firstSrc);
-        ih = sourceHeight(firstSrc);
-      }
-      const sfi = Number.isInteger(fe.sourceFrameIdx) ? fe.sourceFrameIdx : idx;
-      const frameOv = sfi === 0 ? ovPose
-        : (ovPose && Array.isArray(ovPose.frames) ? ovPose.frames[sfi] : null);
-      const hasFrameOv = !!(frameOv && (Number.isFinite(frameOv.ax) || Number.isFinite(frameOv.ay)
-        || Number.isFinite(frameOv.s) || Number.isFinite(Number(frameOv.rot))
-        || 'flipX' in frameOv || 'flipY' in frameOv));
-      // 与角色助手 effectiveFrameParams 保持一致：局部变体覆盖叠加在内置按皮肤基线之上，不丢未改字段
-      const skinPose = hasFrameOv
-        ? (sfi === 0 && tablePose ? { ...tablePose, ...frameOv } : frameOv)
-        : (sfi === 0 ? tablePose : null);
-      let s = (skinPose && Number.isFinite(skinPose.s)) ? skinPose.s : fe.s;
-      let ax = (skinPose && Number.isFinite(skinPose.ax)) ? skinPose.ax : fe.ax;
-      let ay = (skinPose && Number.isFinite(skinPose.ay)) ? skinPose.ay : fe.ay;
-      if (!Number.isFinite(s) || s <= 0 || !Number.isFinite(ax) || !Number.isFinite(ay)) {
-        // 占位帧缺参数时借首帧包围盒估算（每动作只扫一次），补齐时精确重算，
-        // 不为每个占位帧重复全图扫描阻塞首帧
-        let fit;
-        if (!fe.source && pendingFitCache.has(act.id)) {
-          fit = pendingFitCache.get(act.id);
-        } else {
-          fit = computeAutoFit(fe.source || firstSrc, { width: CW, height: CH, anchorY });
-          if (!fe.source) pendingFitCache.set(act.id, fit);
+      const tablePose = (charSpec.builtin && charSpec.id === 'dazhuang'
+        && legacySharedApplies(act) === false)
+        ? ((POSE_LAYOUT_BY_SKIN[act.id] && POSE_LAYOUT_BY_SKIN[act.id][variantId])
+          || POSE_LAYOUT[act.id] || null)
+        : ((charSpec.builtin && charSpec.id === 'dazhuang' && POSE_LAYOUT_BY_SKIN[act.id]
+          && !isLegacySharedEdit(act))
+          ? POSE_LAYOUT_BY_SKIN[act.id][variantId] : null);
+      const resolvedFrames = frameEntries.map((fe, idx) => {
+        const iw = sourceWidth(fe.source);
+        const ih = sourceHeight(fe.source);
+        const sfi = Number.isInteger(fe.sourceFrameIdx) ? fe.sourceFrameIdx : idx;
+        const frameOv = sfi === 0 ? ovPose
+          : (ovPose && Array.isArray(ovPose.frames) ? ovPose.frames[sfi] : null);
+        const hasFrameOv = !!(frameOv && (Number.isFinite(frameOv.ax) || Number.isFinite(frameOv.ay)
+          || Number.isFinite(frameOv.s) || Number.isFinite(Number(frameOv.rot))
+          || 'flipX' in frameOv || 'flipY' in frameOv));
+        // 与角色助手 effectiveFrameParams 保持一致：局部变体覆盖叠加在内置按皮肤基线之上，不丢未改字段
+        const skinPose = hasFrameOv
+          ? (sfi === 0 && tablePose ? { ...tablePose, ...frameOv } : frameOv)
+          : (sfi === 0 ? tablePose : null);
+        let s = (skinPose && Number.isFinite(skinPose.s)) ? skinPose.s : fe.s;
+        let ax = (skinPose && Number.isFinite(skinPose.ax)) ? skinPose.ax : fe.ax;
+        let ay = (skinPose && Number.isFinite(skinPose.ay)) ? skinPose.ay : fe.ay;
+        if (!Number.isFinite(s) || s <= 0 || !Number.isFinite(ax) || !Number.isFinite(ay)) {
+          const fit = computeAutoFit(fe.source, { width: CW, height: CH, anchorY });
+          if (!Number.isFinite(s) || s <= 0) {
+            const bw = fit.bounds.w, bh = fit.bounds.h;
+            s = (iw > CW * 0.92 || ih > CH * 0.92 || (bw < CW * 0.22 && bh < CH * 0.22))
+              ? fit.s : 1.0;
+          }
+          if (!Number.isFinite(ax)) ax = fit.ax;
+          if (!Number.isFinite(ay)) ay = fit.ay;
         }
-        if (!Number.isFinite(s) || s <= 0) {
-          const bw = fit.bounds.w, bh = fit.bounds.h;
-          s = (iw > CW * 0.92 || ih > CH * 0.92 || (bw < CW * 0.22 && bh < CH * 0.22))
-            ? fit.s : 1.0;
-        }
-        if (!Number.isFinite(ax)) ax = fit.ax;
-        if (!Number.isFinite(ay)) ay = fit.ay;
-      }
-      // 768×768 规范化代理图（proxySize===768 / noLegacyRef===true）以及用户显式调整过的体型 s
-      // 严格按设定值渲染，与角色助手预览 1:1 一致；仅对未规范化且未经用户编辑的异常巨图做防爆兜底
-      const isProxy = !!(fe.noLegacyRef || fe.proxySize === 768);
-      const hasExplicitScale = !!(act.userEdited || (ovPose && ovPose.userEdited)
-        || (frameOv && Number.isFinite(frameOv.s)));
-      const rot = (skinPose && Number.isFinite(Number(skinPose.rot))) ? Number(skinPose.rot) : (fe.rot || 0);
-      const flipX = skinPose && 'flipX' in skinPose ? !!skinPose.flipX : !!fe.flipX;
-      const flipY = skinPose && 'flipY' in skinPose ? !!skinPose.flipY : !!fe.flipY;
-      const lay = computeFrameLayout({
-        iw, ih, CW, CH, anchorX, anchorY, headTopY, feetY,
-        s, ax, ay, rot, flipX, flipY, isProxy, hasExplicitScale
-      });
-      if (updateRaw) {
+        // 768×768 规范化代理图（proxySize===768 / noLegacyRef===true）以及用户显式调整过的体型 s
+        // 严格按设定值渲染，与角色助手预览 1:1 一致；仅对未规范化且未经用户编辑的异常巨图做防爆兜底
+        const isProxy = !!(fe.noLegacyRef || fe.proxySize === 768);
+        const hasExplicitScale = !!(act.userEdited || (ovPose && ovPose.userEdited)
+          || (frameOv && Number.isFinite(frameOv.s)));
+        const rot = (skinPose && Number.isFinite(Number(skinPose.rot))) ? Number(skinPose.rot) : (fe.rot || 0);
+        const flipX = skinPose && 'flipX' in skinPose ? !!skinPose.flipX : !!fe.flipX;
+        const flipY = skinPose && 'flipY' in skinPose ? !!skinPose.flipY : !!fe.flipY;
+        const lay = computeFrameLayout({
+          iw, ih, CW, CH, anchorX, anchorY, headTopY, feetY,
+          s, ax, ay, rot, flipX, flipY, isProxy, hasExplicitScale
+        });
         rawCW = Math.max(rawCW, Math.min(lay.effW, CW * 1.15));
         rawCH = Math.max(rawCH, Math.min(lay.effH, CH * 1.15));
-      }
-      return {
-        idx, fe, iw, ih,
-        s: lay.s, effS: lay.effS, effW: lay.effW, effH: lay.effH,
-        dw: lay.dw, dh: lay.dh, dx: lay.dx, dy: lay.dy,
-        ax: lay.ax, ay: lay.ay, rot: lay.rot, flipX: lay.flipX, flipY: lay.flipY,
-        isProxy: lay.isProxy, isHiRes: lay.isHiRes
-      };
-    };
-    const resolvedItems = validActions.map(item => {
-      const firstSrc = item.frameEntries[0] && item.frameEntries[0].source;
-      return {
-        act: item.act,
-        closedImg: item.closedImg,
-        firstSrc,
-        resolvedFrames: item.frameEntries.map((fe, idx) => resolveFrame(item.act, fe, idx, firstSrc))
-      };
+        return {
+          idx, fe, iw, ih,
+          s: lay.s, effS: lay.effS, effW: lay.effW, effH: lay.effH,
+          dw: lay.dw, dh: lay.dh, dx: lay.dx, dy: lay.dy,
+          ax: lay.ax, ay: lay.ay, rot: lay.rot, flipX: lay.flipX, flipY: lay.flipY,
+          isProxy: lay.isProxy, isHiRes: lay.isHiRes
+        };
+      });
+      return { act, resolvedFrames, closedImg };
     });
     if (charSpec.id === 'dazhuang') {
       // 原生角色效应归一化坐标统一对齐到标准竖姿基准画布（472×525），
@@ -644,67 +547,15 @@ export class Engine {
       rawCW = 472;
       rawCH = 525;
     }
-    // 所有角色（含原生大壮替换宽图/高图，以及自定义角色）：若任意动作缩放/旋转后超出画布，自动安全补边防止左右/上下裁切。
-    // 紧急修复 A：补边需求按每动作首帧的「不透明内容」估算而非整图矩形——
-    // 旧口径把透明边距也算溢出，一个离群动作（1024×576、s=1.83）就把
-    // 全局编译画布撑到单帧约 8.48MiB、全部帧一起爆炸。内容框取首帧
-    // 缩略扫描的 alpha 包围盒，再向外扩 6% 源尺寸余量覆盖后续帧肢体
-    // 摆动（钳在源图内）；扫描失败/全透明时回落整图矩形（不裁优先）。
-    // 取舍：后续帧极端伸展超出首帧内容+余量时，超出部分可能被裁；
-    // 换取透明边距不再撑大每帧画布。最后 capGlobalPad 再做面积封顶
-    // （补边后面积 ≤ 原画布 3 倍，等比收缩四边、原画布区域完整保留，
-    // 只裁溢出且超封顶的极端伸展），单帧画布有硬上限、保留估算与
-    // 192MB 上限才能真正生效。正常包补边远低于封顶，不受影响。
-    const contentFracCache = new Map();
-    const contentFrac = src => {
-      if (!src) return null;
-      if (contentFracCache.has(src)) return contentFracCache.get(src);
-      let frac = null;
-      try {
-        const cols = 96, rows = 96;
-        const thumb = makeCanvas(cols, rows);
-        const tx = thumb.getContext('2d', { willReadFrequently: true });
-        tx.drawImage(src, 0, 0, cols, rows);
-        const d = tx.getImageData(0, 0, cols, rows).data;
-        let minC = cols, minR = rows, maxC = -1, maxR = -1;
-        for (let y = 0; y < rows; y++) {
-          for (let x = 0; x < cols; x++) {
-            if (d[(y * cols + x) * 4 + 3] >= 8) {
-              if (x < minC) minC = x;
-              if (x > maxC) maxC = x;
-              if (y < minR) minR = y;
-              if (y > maxR) maxR = y;
-            }
-          }
-        }
-        if (maxC >= minC && maxR >= minR) {
-          // 缩略格量化误差：四边各扩一格
-          frac = [
-            Math.max(0, (minC - 1) / cols), Math.max(0, (minR - 1) / rows),
-            Math.min(1, (maxC + 2) / cols), Math.min(1, (maxR + 2) / rows)
-          ];
-        }
-      } catch (_) { frac = null; }
-      contentFracCache.set(src, frac);
-      return frac;
-    };
+    // 所有角色（含原生大壮替换宽图/高图，以及自定义角色）：若任意动作缩放/旋转后超出画布，自动安全补边防止左右/上下裁切
     let minX = 0, minY = 0, maxX = CW, maxY = CH;
     for (const item of resolvedItems) {
-      const frac = contentFrac(item.firstSrc);
       for (const rf of item.resolvedFrames) {
         const { iw, ih, s, ax, ay, rot, flipX, flipY } = rf;
-        let rx0 = 0, ry0 = 0, rx1 = iw, ry1 = ih;
-        if (frac) {
-          const mx = Math.max(4, iw * 0.06), my = Math.max(4, ih * 0.06);
-          rx0 = Math.max(0, frac[0] * iw - mx);
-          ry0 = Math.max(0, frac[1] * ih - my);
-          rx1 = Math.min(iw, frac[2] * iw + mx);
-          ry1 = Math.min(ih, frac[3] * ih + my);
-        }
         const rad = rot * Math.PI / 180;
         const cosA = Math.cos(rad), sinA = Math.sin(rad);
         const fx = (flipX ? -1 : 1) * s, fy = (flipY ? -1 : 1) * s;
-        for (const [cx0, cy0] of [[rx0, ry0], [rx1, ry0], [rx0, ry1], [rx1, ry1]]) {
+        for (const [cx0, cy0] of [[0, 0], [iw, 0], [0, ih], [iw, ih]]) {
           const px = (cx0 - ax) * fx, py = (cy0 - ay) * fy;
           const gx = anchorX + px * cosA - py * sinA;
           const gy = anchorY + px * sinA + py * cosA;
@@ -716,14 +567,10 @@ export class Engine {
       }
     }
     const MAX_EXTRA_PAD = Math.max(640, Math.max(CW, CH));
-    const cappedPad = capGlobalPad({
-      CW, CH,
-      padL: Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, -minX))),
-      padT: Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, -minY))),
-      padR: Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, maxX - CW))),
-      padB: Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, maxY - CH)))
-    });
-    const { padL, padT, padR, padB } = cappedPad;
+    const padL = Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, -minX)));
+    const padT = Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, -minY)));
+    const padR = Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, maxX - CW)));
+    const padB = Math.min(MAX_EXTRA_PAD, Math.ceil(Math.max(0, maxY - CH)));
     if (padL || padT || padR || padB) {
       const origCW = CW;
       const origCH = CH;
@@ -765,157 +612,95 @@ export class Engine {
       ctx2.drawImage(src, 0, 0, sw, sh, -ax, -ay, iw, ih);
       ctx2.restore();
     };
-    const compileOne = (act, rf, closedImg, autoClosedRaw, autoClosedGroupsRaw) => {
-      const { idx, fe, iw, ih, s, effS, effW, effH, dx, dy, ax, ay, rot, flipX, flipY } = rf;
-      const rawOffX = Math.floor((rawCW - effW) / 2);
-      const rawOffY = rawCH - effH;
-      const c = makeCanvas(CW, CH);
-      const cx = c.getContext('2d');
-      cx.imageSmoothingEnabled = true;
-      cx.imageSmoothingQuality = 'high';
-      drawTransformed(cx, fe.source, iw, ih, rf);
-
-      let closedCanvas = null;
-      if (idx === 0 && closedImg) {
-        const cw = sourceWidth(closedImg), ch = sourceHeight(closedImg);
-        const closedRf = (cw > 0 && ch > 0 && iw > 0 && ih > 0 && (Math.abs(cw - iw) > 2 || Math.abs(ch - ih) > 2))
-          ? {
-              ...rf,
-              iw: cw,
-              ih: ch,
-              s: Math.max(0.01, rf.s * Math.min(iw / cw, ih / ch)),
-              ax: clamp(rf.ax * (cw / iw), 0, cw),
-              ay: clamp(rf.ay * (ch / ih), 0, ch)
-            }
-          : rf;
-        closedCanvas = makeCanvas(CW, CH);
-        const ccx = closedCanvas.getContext('2d');
-        ccx.imageSmoothingEnabled = true;
-        ccx.imageSmoothingQuality = 'high';
-        drawTransformed(ccx, closedImg, cw, ch, closedRf);
-      } else if (autoClosedRaw.has(`${act.id}#${idx}`) || (idx === 0 && autoClosedRaw.has(act.id))) {
-        const rc = autoClosedRaw.get(`${act.id}#${idx}`) || autoClosedRaw.get(act.id);
-        closedCanvas = makeCanvas(CW, CH);
-        const ccx = closedCanvas.getContext('2d');
-        ccx.imageSmoothingEnabled = true;
-        ccx.imageSmoothingQuality = 'high';
-        drawTransformed(ccx, rc, iw, ih, rf);
-      }
-
-      let closedGroups = null;
-      const rawGroups = autoClosedGroupsRaw.get(`${act.id}#${idx}`) || (idx === 0 ? autoClosedGroupsRaw.get(act.id) : null);
-      if (Array.isArray(rawGroups) && rawGroups.length >= 2 && !(idx === 0 && closedImg)) {
-        closedGroups = rawGroups.map(g => {
-          const gc = makeCanvas(CW, CH);
-          const gcx = gc.getContext('2d');
-          gcx.imageSmoothingEnabled = true;
-          gcx.imageSmoothingQuality = 'high';
-          drawTransformed(gcx, g.canvas, iw, ih, rf);
-          return { group: g.group, canvas: gc };
-        });
-      }
-
-      const tr = { dx, dy, s, effS, rawOffX, rawOffY, rawCW, rawCH, CW, CH, headTopY, feetY, anchorX, anchorY, iw, ih, ax, ay, rot, flipX, flipY, norm: (fe.source && fe.source._norm) || null };
-      const box = this._scanFrameBox(c);
-      const compiled = {
-        idx,
-        sourceFrameIdx: Number.isInteger(fe.sourceFrameIdx) ? fe.sourceFrameIdx : idx,
-        canvas: c,
-        closedCanvas,
-        closedGroups,
-        dur: fe.dur || act.frameDur || 0.24,
-        transform: tr,
-        _fe: fe,
-        _subIdx: fe.subIdx || 0,
-        _pending: false,
-        _lazyTask: fe.lazyTask || null,
-        _v: 0,
-        _eyeBoxes: this.eyeBoxes.get(`${act.id}#${idx}`) || null,
-        _box: box,
-        _boxAll: closedCanvas ? unionBoxes(box, this._scanFrameBox(closedCanvas)) : box
-      };
-      if (idx === 0) {
-        this.sprites.set(act.id, c);
-        if (closedCanvas) this.closed.set(act.id, closedCanvas);
-        this.poseTransform.set(act.id, tr);
-      }
-      return compiled;
-    };
-    // 后台补齐单帧的 auto 眨眼合成（与首帧阶段同一口径，只处理这一帧）
-    const makeAutoClosed = (act, fe, idx) => {
-      const empty = { raw: new Map(), groups: new Map() };
-      if (!fe.source || effBlinkCfg(act).mode !== 'auto') return empty;
-      const framesNow = this.actionFrames.get(act.id) || [];
-      const ovBlink0 = variantOv(act) && variantOv(act).blink;
-      const perFrame = framesNow.length > 1
-        || Array.isArray(act.blink.eyeCoarseList) || Array.isArray(act.blink.eyeFixedList)
-        || (ovBlink0 && Array.isArray(ovBlink0.eyeFixedList))
-        || (act.blink && Array.isArray(act.blink.frameKeys) && framesNow.length > 1);
-      const iw = sourceWidth(fe.source), ih = sourceHeight(fe.source);
-      const rc = makeCanvas(iw, ih);
-      const rx = rc.getContext('2d', { willReadFrequently: true });
-      rx.drawImage(fe.source, 0, 0);
-      const key = perFrame ? `${act.id}#${idx}` : act.id;
-      const sprites = new Map([[key, rc]]);
-      const rawCoarse = perFrame
-        ? (Array.isArray(act.blink.eyeCoarseList) ? act.blink.eyeCoarseList[idx] : (idx === 0 ? act.blink.eyeCoarse : null))
-        : act.blink.eyeCoarse;
-      const coarse = normBoxes(fe.source, rawCoarse);
-      const fixed = mapEyeBoxes(fe.source, effEyeBoxes(act, idx));
-      const eyeCoarseMap = {};
-      const eyeFixedMap = {};
-      if (coarse) eyeCoarseMap[key] = coarse;
-      if (fixed) eyeFixedMap[key] = fixed;
-      return {
-        raw: buildClosedMap(sprites, eyeCoarseMap, eyeFixedMap),
-        groups: buildClosedGroupsMap(sprites, eyeFixedMap)
-      };
-    };
-    const compileFrame = (act, fe, idx) => {
-      const framesNow = this.actionFrames.get(act.id) || [];
-      const firstSrc = framesNow[0] && framesNow[0]._fe && framesNow[0]._fe.source;
-      const rf = resolveFrame(act, fe, idx, firstSrc, false);
-      rf.dx += padL;
-      rf.dy += padT;
-      const { raw, groups } = makeAutoClosed(act, fe, idx);
-      return compileOne(act, rf, null, raw, groups);
-    };
     for (const item of resolvedItems) {
       const { act, resolvedFrames, closedImg } = item;
       const compiledFrames = [];
+
       for (const rf of resolvedFrames) {
-        if (rf.fe.pending) {
-          // 占位帧：共享首帧 canvas/闭眼图，切到未补齐帧不闪不空；
-          // transform 用估算布局，补齐时整帧替换
-          const first = compiledFrames[0];
-          const { idx, fe, iw, ih, s, effS, effW, effH, dx, dy, ax, ay, rot, flipX, flipY } = rf;
-          compiledFrames.push({
-            idx,
-            sourceFrameIdx: Number.isInteger(fe.sourceFrameIdx) ? fe.sourceFrameIdx : idx,
-            canvas: first.canvas,
-            closedCanvas: first.closedCanvas,
-            closedGroups: first.closedGroups,
-            dur: fe.dur || act.frameDur || 0.24,
-            transform: {
-              dx, dy, s, effS,
-              rawOffX: Math.floor((rawCW - effW) / 2), rawOffY: rawCH - effH,
-              rawCW, rawCH, CW, CH, headTopY, feetY, anchorX, anchorY,
-              iw, ih, ax, ay, rot, flipX, flipY, norm: null
-            },
-            _fe: fe,
-            _subIdx: fe.subIdx || 0,
-            _pending: true,
-            _lazyTask: fe.lazyTask || null,
-            _v: 0,
-            _eyeBoxes: this.eyeBoxes.get(`${act.id}#${idx}`) || null,
-            _box: first._box,
-            _boxAll: first._boxAll
-          });
-          continue;
+        const { idx, fe, iw, ih, s, effS, effW, effH, dx, dy, ax, ay, rot, flipX, flipY } = rf;
+        const rawOffX = Math.floor((rawCW - effW) / 2);
+        const rawOffY = rawCH - effH;
+
+        const c = makeCanvas(CW, CH);
+        const cx = c.getContext('2d');
+        cx.imageSmoothingEnabled = true;
+        cx.imageSmoothingQuality = 'high';
+        drawTransformed(cx, fe.source, iw, ih, rf);
+
+        let closedCanvas = null;
+        if (idx === 0 && closedImg) {
+          const cw = sourceWidth(closedImg), ch = sourceHeight(closedImg);
+          const closedRf = (cw > 0 && ch > 0 && iw > 0 && ih > 0 && (Math.abs(cw - iw) > 2 || Math.abs(ch - ih) > 2))
+            ? {
+                ...rf,
+                iw: cw,
+                ih: ch,
+                s: Math.max(0.01, rf.s * Math.min(iw / cw, ih / ch)),
+                ax: clamp(rf.ax * (cw / iw), 0, cw),
+                ay: clamp(rf.ay * (ch / ih), 0, ch)
+              }
+            : rf;
+          closedCanvas = makeCanvas(CW, CH);
+          const ccx = closedCanvas.getContext('2d');
+          ccx.imageSmoothingEnabled = true;
+          ccx.imageSmoothingQuality = 'high';
+          drawTransformed(ccx, closedImg, cw, ch, closedRf);
+        } else if (autoClosedRaw.has(`${act.id}#${idx}`) || (idx === 0 && autoClosedRaw.has(act.id))) {
+          const rc = autoClosedRaw.get(`${act.id}#${idx}`) || autoClosedRaw.get(act.id);
+          closedCanvas = makeCanvas(CW, CH);
+          const ccx = closedCanvas.getContext('2d');
+          ccx.imageSmoothingEnabled = true;
+          ccx.imageSmoothingQuality = 'high';
+          drawTransformed(ccx, rc, iw, ih, rf);
         }
-        compiledFrames.push(compileOne(act, rf, closedImg, autoClosedRaw, autoClosedGroupsRaw));
+
+        let closedGroups = null;
+        const rawGroups = autoClosedGroupsRaw.get(`${act.id}#${idx}`) || (idx === 0 ? autoClosedGroupsRaw.get(act.id) : null);
+        if (Array.isArray(rawGroups) && rawGroups.length >= 2 && !(idx === 0 && closedImg)) {
+          closedGroups = rawGroups.map(g => {
+            const gc = makeCanvas(CW, CH);
+            const gcx = gc.getContext('2d');
+            gcx.imageSmoothingEnabled = true;
+            gcx.imageSmoothingQuality = 'high';
+            drawTransformed(gcx, g.canvas, iw, ih, rf);
+            return { group: g.group, canvas: gc };
+          });
+        }
+
+        const tr = { dx, dy, s, effS, rawOffX, rawOffY, rawCW, rawCH, CW, CH, headTopY, feetY, anchorX, anchorY, iw, ih, ax, ay, rot, flipX, flipY, norm: (fe.source && fe.source._norm) || null };
+        compiledFrames.push({
+          idx,
+          sourceFrameIdx: Number.isInteger(fe.sourceFrameIdx) ? fe.sourceFrameIdx : idx,
+          canvas: c,
+          closedCanvas,
+          closedGroups,
+          dur: fe.dur || act.frameDur || 0.24,
+          transform: tr
+        });
+
+        if (idx === 0) {
+          this.sprites.set(act.id, c);
+          if (closedCanvas) this.closed.set(act.id, closedCanvas);
+          this.poseTransform.set(act.id, tr);
+        }
       }
       this.actionFrames.set(act.id, compiledFrames);
+    }
+
+    // 编译完成：旧皮肤帧 + 本次临时源图/闭眼合成中间画布立即释放，
+    // 不等 GC（小黄人 289 帧名义约 2.39GiB，滞留即任务管理器不回落）
+    {
+      const seen = new Set(collectActionFrameCanvases(this.actionFrames));
+      releaseCanvases(oldFrameCanvases, seen);
+      const temp = [];
+      for (const item of validActions) {
+        for (const fe of item.frameEntries || []) temp.push(fe && fe.source);
+        temp.push(item.closedImg);
+      }
+      for (const c of autoBlinkSprites.values()) temp.push(c);
+      for (const c of autoClosedRaw.values()) temp.push(c);
+      for (const gs of autoClosedGroupsRaw.values()) for (const g of gs || []) temp.push(g && g.canvas);
+      releaseCanvases(temp, seen);
     }
 
     // 绝对大小标尺（10 = 40px Win10 任务栏高度）：清单声明了冻结参考高度
@@ -1001,32 +786,6 @@ export class Engine {
       this.act = def;
       this.prevAct = def;
     }
-    // 懒加载队列：当前动作 > 轮换 > 绑定 > 其余，空闲分片补齐占位帧
-    this._actUsedAt.set(this.act, nowSec());
-    this._lazyCtx = {
-      gen: lazyGen, makeEntry, makePlaceholder, compileFrame,
-      headEyeBoxes, mapEyeBoxes, missingFrames
-    };
-    const tasksByAct = new Map();
-    for (const item of validActions) {
-      const seen = new Set();
-      const list = [];
-      for (const fe of item.frameEntries) {
-        if (fe.pending && fe.lazyTask && !seen.has(fe.lazyTask)) {
-          seen.add(fe.lazyTask);
-          list.push(fe.lazyTask);
-        }
-      }
-      if (list.length) tasksByAct.set(item.act.id, list);
-    }
-    const lazyOrder = orderLazyActions(validActions.map(v => v.act.id), {
-      priority: this.act,
-      loop: this.loopOrder || [],
-      bindings: Object.values(charSpec.bindings || {})
-    });
-    this._lazyQueue = lazyOrder.flatMap(id => tasksByAct.get(id) || []);
-    this._lazyPendingActs = new Set(tasksByAct.keys());
-    if (this._lazyQueue.length) this._scheduleLazy(false);
   }
 
   async reloadCharacter(charSpec, variantId, opts = {}) {
@@ -1066,504 +825,6 @@ export class Engine {
   async reload(skin, sockBlack) {
     return this.reloadCharacter(this.charSpec || BUILTIN_DAZHUANG, skin,
       sockBlack !== undefined ? { sockBlack } : {});
-  }
-
-  // ---------- 多帧懒加载运行时 ----------
-  // 首帧已在 load 显示；占位帧共享首帧 canvas。后台按
-  // 当前>轮换>绑定>其余 的顺序补齐，但紧急修复 A 后安全策略为：
-  // ① 必需集只留当前+上一+urgent，轮换/绑定不再豁免上限与淘汰；
-  // ② 保留上限 192MB 逐帧严格守：非当前动作下一帧会超限就不编，
-  //    当前动作编译前先 LRU 淘汰非必需动作腾挪；
-  // ③ 占空比严格限流：非紧急 1 帧/4ms、间隔≥120ms、rIC timeout
-  //    5000ms，紧急当前动作 2 帧/8ms、间隔≥32ms，无 setTimeout(0) 连跑；
-  // ④ 淘汰后不自动重入预热队列防乒乓，切到时 _prioritizeLazy 从帧的
-  //    _lazyTask 重建队列；
-  // ⑤ setLazyPaused(on) 门：暂停只许当前动作补齐，其余停在队列里，
-  //    恢复后补调度；_lazyYield 阻塞时等待而非 return false 丢任务
-  //    （仅当当前动作任务在排队时才中止解码并把本任务重新入队让路）。
-  _lazyEssential() {
-    return essentialLazyIds({
-      act: this.act, prevAct: this.prevAct, urgentAct: this._lazyUrgentAct
-    });
-  }
-
-  // 下一帧编译保留量估算：取该动作已编译帧的最大值（编译画布+闭眼+
-  // 分组+保留的源帧 canvas），首帧即样本；无样本时按双画布保守估。
-  _lazyFrameBytes(actId) {
-    let best = 0;
-    for (const fr of this.actionFrames.get(actId) || []) {
-      if (!fr || fr._pending) continue;
-      const src = fr._fe && fr._fe.source;
-      const b = estimateCompiledFrameBytes(this.CW, this.CH, {
-        closed: !!fr.closedCanvas,
-        groups: fr.closedGroups ? fr.closedGroups.length : 0,
-        sourceBytes: src ? sourceWidth(src) * sourceHeight(src) * 4 : 0
-      });
-      if (b > best) best = b;
-    }
-    return best || estimateCompiledFrameBytes(this.CW, this.CH, { closed: true });
-  }
-
-  _lazyRetained() {
-    const perAct = new Map();
-    let total = 0;
-    for (const [actId, frames] of this.actionFrames) {
-      let bytes = 0, evictableBytes = 0;
-      frames.forEach((fr, i) => {
-        if (!fr) return;
-        const src = fr._fe && fr._fe.source;
-        const sourceBytes = src ? sourceWidth(src) * sourceHeight(src) * 4 : 0;
-        if (fr._pending) {
-          // 占位共享首帧 canvas 不重复计；但源帧 canvas 若还挂着要计
-          bytes += sourceBytes;
-          return;
-        }
-        const b = estimateCompiledFrameBytes(this.CW, this.CH, {
-          closed: !!fr.closedCanvas,
-          groups: fr.closedGroups ? fr.closedGroups.length : 0,
-          sourceBytes
-        });
-        bytes += b;
-        if (i > 0) evictableBytes += b;
-      });
-      perAct.set(actId, { id: actId, bytes, evictableBytes });
-      total += bytes;
-    }
-    return { perAct, total };
-  }
-
-  // 逐帧守上限：当前动作恒可编；非当前动作下一帧会超 192MB 就不编。
-  _lazyCanCompile(actId) {
-    return shouldCompileLazyFrame({
-      isCurrent: actId === this.act,
-      retainedBytes: this._lazyRetained().total,
-      nextFrameBytes: this._lazyFrameBytes(actId)
-    });
-  }
-
-  // 暂停门（如游戏/高负载时由上层调用）：暂停只许当前动作补齐，
-  // 其余任务留在队列里不丢；恢复后补调度（当前待补齐走紧急间隔）。
-  setLazyPaused(on) {
-    const next = !!on;
-    if (next === this._lazyPaused) return next;
-    this._lazyPaused = next;
-    if (!next) this._scheduleLazy(this._lazyPendingActs.has(this.act));
-    return next;
-  }
-
-  _scheduleLazy(urgent = false) {
-    if (!this._lazyQueue.length || this._lazyRunning) return;
-    if (this._lazyScheduled && !urgent) return;
-    this._lazyScheduled = true;
-    const run = () => {
-      this._lazyScheduled = false;
-      this._runLazy().catch(() => {});
-    };
-    if (urgent) {
-      // 紧急也不许 setTimeout(0) 连跑：至少隔一个紧急分片间隔
-      setTimeout(run, lazySliceBudget({ urgent: true }).minIntervalMs);
-    } else if (typeof requestIdleCallback === 'function') {
-      requestIdleCallback(run, { timeout: LAZY_IDLE_TIMEOUT_MS });
-    } else {
-      setTimeout(run, lazySliceBudget({ perfMode: !!this.perfMode }).minIntervalMs);
-    }
-  }
-
-  async _waitLazyIdle(urgent = false) {
-    const budget = lazySliceBudget({ perfMode: !!this.perfMode, urgent });
-    // 先守分片最小间隔，再等真空闲（rIC timeout 拉长到 5000ms）
-    await new Promise(resolve => setTimeout(resolve, budget.minIntervalMs));
-    if (!urgent && typeof requestIdleCallback === 'function') {
-      await new Promise(resolve => {
-        requestIdleCallback(() => resolve(), { timeout: LAZY_IDLE_TIMEOUT_MS });
-      });
-    }
-  }
-
-  // 切到未补齐动作：其任务提到队首紧急补齐，期间占位帧（首帧图）持续
-  // 显示不闪。被淘汰动作的任务已不在队列里，这里从帧的 _lazyTask
-  // 重建（淘汰不自动回队防乒乓，但切到时必须能恢复补齐）。
-  _prioritizeLazy(actId) {
-    if (!actId) return;
-    const frames = this.actionFrames.get(actId);
-    if (!frames || !frames.some(fr => fr && fr._pending)) {
-      this._lazyPendingActs.delete(actId);
-      return;
-    }
-    this._actUsedAt.set(actId, nowSec());
-    this._lazyPendingActs.add(actId);
-    const mine = this._lazyQueue.filter(t => t.actId === actId);
-    const rebuilt = [];
-    for (const fr of frames) {
-      const task = fr && fr._pending ? fr._lazyTask : null;
-      if (task && (!this._lazyCtx || task.gen === this._lazyCtx.gen)
-        && !mine.includes(task) && !rebuilt.includes(task)) {
-        rebuilt.push(task);
-      }
-    }
-    const others = this._lazyQueue.filter(t => t.actId !== actId);
-    this._lazyQueue = [...mine, ...rebuilt, ...others];
-    this._lazyUrgentAct = actId;
-    this._scheduleLazy(true);
-  }
-
-  async _lazyYield(slice, task) {
-    const ctx = this._lazyCtx;
-    if (!ctx || task.gen !== ctx.gen) return false;
-    for (;;) {
-      if (!this._lazyCtx || task.gen !== this._lazyCtx.gen) return false;
-      const isCurrent = task.actId === this.act;
-      const urgent = isCurrent || task.actId === this._lazyUrgentAct;
-      // 阻塞条件：暂停且非当前 / 拖拽抛飞且非紧急 / 非当前且下一帧超上限。
-      // 等待而非 return false 丢任务：暂停恢复、切到本动作（变当前）、
-      // 拖拽结束都会自然放行，解码位置不丢、无需重解已编译帧。
-      const blocked = (this._lazyPaused && !isCurrent)
-        || ((this.dragging || this.phys) && !urgent)
-        || !this._lazyCanCompile(task.actId);
-      if (blocked) {
-        // 当前动作另有任务排队时不能占着 runner 等：中止本次解码并
-        // 标记重新入队（slice.requeue），让当前动作先补齐，本任务不丢。
-        if (this._lazyQueue.some(t => t.actId === this.act && t !== task)) {
-          slice.requeue = true;
-          return false;
-        }
-        await new Promise(resolve => setTimeout(resolve, 60));
-        continue;
-      }
-      const budget = lazySliceBudget({ perfMode: !!this.perfMode, urgent });
-      if (slice.done >= budget.maxFrames
-        || performance.now() - slice.start >= budget.maxMs) {
-        await this._waitLazyIdle(urgent);
-        slice.start = performance.now();
-        slice.done = 0;
-        slice.urgent = urgent;
-        continue; // 等待期间可能暂停/切换，重新检查阻塞条件再放行下一帧
-      }
-      slice.urgent = urgent;
-      return true;
-    }
-  }
-
-  _installLazy(actId, placeholderFe, feReal, task, subIdx = 0) {
-    const ctx = this._lazyCtx;
-    const frames = this.actionFrames.get(actId);
-    const act = this.getActionMeta(actId);
-    if (!ctx || !frames || !act) return -1;
-    let pos = frames.findIndex(fr => fr._fe === placeholderFe);
-    if (pos < 0 && task) {
-      pos = frames.findIndex(fr => fr._lazyTask === task && (fr._subIdx || 0) === subIdx);
-    }
-    if (pos < 0) return -1;
-    const compiled = ctx.compileFrame(act, feReal, pos);
-    compiled._v = (frames[pos]._v || 0) + 1;
-    compiled._subIdx = subIdx;
-    compiled._lazyTask = task || frames[pos]._lazyTask || null;
-    const boxes = ctx.mapEyeBoxes(feReal.source, ctx.headEyeBoxes(act, pos));
-    if (Array.isArray(boxes) && boxes.length) {
-      this.eyeBoxes.set(`${actId}#${pos}`, boxes);
-      compiled._eyeBoxes = boxes;
-    } else {
-      this.eyeBoxes.delete(`${actId}#${pos}`);
-      compiled._eyeBoxes = null;
-    }
-    const durChanged = Math.abs((frames[pos].dur || 0) - (compiled.dur || 0)) > 1e-6;
-    frames[pos] = compiled;
-    if (durChanged && this._frameSeqCache) {
-      for (const key of [...this._frameSeqCache.keys()]) {
-        if (key.startsWith(`${actId}|`)) this._frameSeqCache.delete(key);
-      }
-    }
-    if (!frames.some(fr => fr._pending)) {
-      this._lazyPendingActs.delete(actId);
-      // 必需动作补齐后刷新帧表身份：并集/动作包围盒按完整帧合并（缓存合并便宜）
-      if (this._lazyEssential().has(actId)) this.actionFrames = new Map(this.actionFrames);
-    }
-    if (actId === this.act || actId === this.prevAct) this._dirty = true;
-    return pos;
-  }
-
-  // 后续文件本身是动态图：首帧装入占位位，其余子帧占位插入其后并排队补齐
-  _spliceLazyPlaceholders(actId, pos, task, total, decodeRest) {
-    const ctx = this._lazyCtx;
-    const frames = this.actionFrames.get(actId);
-    const act = this.getActionMeta(actId);
-    if (!ctx || !frames || !act || pos < 0) return null;
-    const restTask = {
-      kind: 'rest', actId, gen: task.gen, decodeRest,
-      f: task.f, skinPose: task.skinPose, fi: task.fi,
-      effFile: task.effFile, effDur: task.effDur, placeholders: []
-    };
-    const first = frames[0];
-    const inserted = [];
-    for (let sub = 1; sub < total; sub++) {
-      const ph = ctx.makePlaceholder(act, task.f, task.skinPose, task.fi, task.effDur, restTask);
-      ph.dur = frames[pos].dur;
-      ph.subIdx = sub;
-      restTask.placeholders.push(ph);
-      const boxes = ctx.mapEyeBoxes(
-        first && first._fe && first._fe.source, ctx.headEyeBoxes(act, pos + sub));
-      inserted.push({
-        idx: pos + sub,
-        sourceFrameIdx: task.fi,
-        canvas: first.canvas,
-        closedCanvas: first.closedCanvas,
-        closedGroups: first.closedGroups,
-        dur: ph.dur,
-        transform: { ...frames[pos].transform },
-        _fe: ph,
-        _subIdx: sub,
-        _pending: true,
-        _lazyTask: restTask,
-        _v: 0,
-        _eyeBoxes: Array.isArray(boxes) && boxes.length ? boxes : null,
-        _box: first._box,
-        _boxAll: first._boxAll
-      });
-    }
-    frames.splice(pos + 1, 0, ...inserted);
-    frames.forEach((fr, i) => {
-      if (fr.idx !== i) { fr.idx = i; fr._v = (fr._v || 0) + 1; }
-      if (fr._eyeBoxes) this.eyeBoxes.set(`${actId}#${i}`, fr._eyeBoxes);
-      else this.eyeBoxes.delete(`${actId}#${i}`);
-    });
-    this.hitMaskCache.clear();
-    if (this._frameSeqCache) {
-      for (const key of [...this._frameSeqCache.keys()]) {
-        if (key.startsWith(`${actId}|`)) this._frameSeqCache.delete(key);
-      }
-    }
-    this._lazyPendingActs.add(actId);
-    task.restPlaceholders = restTask.placeholders;
-    return restTask;
-  }
-
-  // 为当前动作腾挪：保留量加预留（下一帧）超上限时，按 LRU 淘汰非必需
-  // 动作的非首帧（回占位、释放编译与源帧 canvas）。淘汰后不自动重入
-  // 预热队列——已排队的该动作任务一并移除，防预热乒乓；切到该动作时
-  // _prioritizeLazy 从帧的 _lazyTask 重建队列再补齐。
-  _evictLazy(forActId, reserveBytes = 0) {
-    const { perAct, total } = this._lazyRetained();
-    if (total + Math.max(0, reserveBytes || 0) <= LAZY_RETAINED_CAP_BYTES) return [];
-    const essential = this._lazyEssential();
-    if (forActId) essential.add(forActId);
-    const list = [...perAct.values()].map(x => ({
-      ...x,
-      essential: essential.has(x.id),
-      lastUsed: this._actUsedAt.get(x.id) || 0
-    }));
-    const evicted = planEviction(
-      list, Math.max(0, LAZY_RETAINED_CAP_BYTES - Math.max(0, reserveBytes || 0)));
-    for (const actId of evicted) {
-      const frames = this.actionFrames.get(actId);
-      if (!frames || !frames[0]) continue;
-      const first = frames[0];
-      frames.forEach((fr, i) => {
-        if (i === 0 || !fr || fr._pending) return;
-        fr.canvas = first.canvas;
-        fr.closedCanvas = first.closedCanvas;
-        fr.closedGroups = first.closedGroups;
-        fr._box = first._box;
-        fr._boxAll = first._boxAll;
-        fr._pending = true;
-        fr._v = (fr._v || 0) + 1;
-        if (fr._fe) fr._fe.source = null; // 源帧 canvas 一并释放，估算才对得上
-      });
-      this._lazyPendingActs.add(actId);
-      this._lazyQueue = this._lazyQueue.filter(t => t.actId !== actId);
-    }
-    return evicted;
-  }
-
-  // 任务当前是否可编：暂停只许当前、拖拽/抛飞非紧急让路、
-  // 非当前下一帧超保留上限不编。不可编的任务留在队列里不丢，
-  // runner 跳过它去找可编任务（尤其当前动作），全不可编则停下等
-  // 切换/恢复触发再调度，不空转。
-  _lazyEligible(task, ignoreDrag = false) {
-    if (!task || !this._lazyCtx || task.gen !== this._lazyCtx.gen) return false;
-    const isCurrent = task.actId === this.act;
-    if (this._lazyPaused && !isCurrent) return false;
-    const urgent = isCurrent || task.actId === this._lazyUrgentAct;
-    if (!ignoreDrag && (this.dragging || this.phys) && !urgent) return false;
-    if (!this._lazyCanCompile(task.actId)) return false;
-    return true;
-  }
-
-  async _runLazyTask(task, slice) {
-    const ctx = this._lazyCtx;
-    if (!ctx || task.gen !== ctx.gen) return;
-    const act = this.getActionMeta(task.actId);
-    if (!act) return;
-    if (task.kind === 'rest') {
-      await task.decodeRest(async (mf, i) => {
-        if (!this._lazyCtx || task.gen !== this._lazyCtx.gen) return false;
-        const frames = this.actionFrames.get(task.actId) || [];
-        const target = frames.find(fr => fr._lazyTask === task && (fr._subIdx || 0) === i);
-        if (target && !target._pending) {
-          // 重新入队后重解：已编译帧跳过编译（只付解码），仍计分片
-          slice.done++;
-          return this._lazyYield(slice, task);
-        }
-        // 装入前严格守门：解码期间可能暂停/切换/保留量变化，
-        // 非当前且暂停或下一帧超上限就不编，任务重新入队不丢。
-        if (task.actId !== this.act
-          && (this._lazyPaused || !this._lazyCanCompile(task.actId))) {
-          slice.requeue = true;
-          return false;
-        }
-        if (task.actId === this.act) {
-          this._evictLazy(task.actId, this._lazyFrameBytes(task.actId));
-        }
-        const ph = task.placeholders[i - 1];
-        if (ph) {
-          const feReal = ctx.makeEntry(act, task.f, task.skinPose, task.fi, mf, task.effFile, task.effDur);
-          feReal.lazyTask = task;
-          this._installLazy(task.actId, ph, feReal, task, i);
-        }
-        slice.done++;
-        return this._lazyYield(slice, task);
-      });
-      return;
-    }
-    // kind === 'file'：后续帧文件只解首帧，动态文件其余子帧再排队
-    const media = await loadMediaFrames(task.urls, task.effFile, {
-      staticOnly: task.frameStaticOnly, firstOnly: true
-    });
-    if (!this._lazyCtx || task.gen !== this._lazyCtx.gen) return;
-    if (!media || !media.frames.length) {
-      const frames = this.actionFrames.get(task.actId) || [];
-      const fr = frames.find(f => f._fe === task.placeholder);
-      if (fr) { fr._pending = false; fr._missing = true; }
-      if (!frames.some(f => f._pending)) this._lazyPendingActs.delete(task.actId);
-      const miss = `${task.actId}:${task.effFile}`;
-      if (!ctx.missingFrames.includes(miss)) ctx.missingFrames.push(miss);
-      return;
-    }
-    if (task.actId !== this.act
-      && (this._lazyPaused || !this._lazyCanCompile(task.actId))) {
-      slice.requeue = true;
-      return;
-    }
-    if (task.actId === this.act) {
-      this._evictLazy(task.actId, this._lazyFrameBytes(task.actId));
-    }
-    const feReal = ctx.makeEntry(act, task.f, task.skinPose, task.fi, media.frames[0], task.effFile, task.effDur);
-    feReal.lazyTask = task;
-    const pos = this._installLazy(task.actId, task.placeholder, feReal, task, 0);
-    slice.done++;
-    const total = Number(media.totalFrames) || 1;
-    if (total > 1 && typeof media.decodeRest === 'function' && pos >= 0) {
-      if (task.installedTotal !== total) {
-        const restTask = this._spliceLazyPlaceholders(task.actId, pos, task, total, media.decodeRest);
-        task.installedTotal = total;
-        if (restTask) this._lazyQueue.unshift(restTask);
-      } else if (Array.isArray(task.restPlaceholders)) {
-        this._lazyQueue.unshift({
-          kind: 'rest', actId: task.actId, gen: task.gen, decodeRest: media.decodeRest,
-          f: task.f, skinPose: task.skinPose, fi: task.fi,
-          effFile: task.effFile, effDur: task.effDur,
-          placeholders: task.restPlaceholders
-        });
-      }
-    } else {
-      task.installedTotal = total;
-    }
-  }
-
-  async _runLazy() {
-    if (this._lazyRunning) return;
-    const ctx = this._lazyCtx;
-    if (!ctx) return;
-    this._lazyRunning = true;
-    let slice = null;
-    let dragRetry = false;
-    try {
-      for (;;) {
-        if (!this._lazyCtx || this._lazyCtx.gen !== ctx.gen) return;
-        if (!this._lazyQueue.length) {
-          // 队列排空：帧表身份变更使并集/动作包围盒与眼顶缓存按完整帧重算一次
-          this.actionFrames = new Map(this.actionFrames);
-          this._dirty = true;
-          return;
-        }
-        const idx = this._lazyQueue.findIndex(t => this._lazyEligible(t));
-        if (idx < 0) {
-          // 全被暂停/上限/拖拽挡住：停下等切换或恢复触发，不空转；
-          // 仅拖拽挡住时定时重试（拖拽结束无专门回调）
-          dragRetry = this._lazyQueue.some(t => this._lazyEligible(t, true));
-          return;
-        }
-        const task = this._lazyQueue[idx];
-        const urgent = task.actId === this.act || task.actId === this._lazyUrgentAct;
-        const budget = lazySliceBudget({ perfMode: !!this.perfMode, urgent });
-        if (slice && slice.done > 0 && (slice.urgent !== urgent
-          || slice.done >= budget.maxFrames
-          || performance.now() - slice.start >= budget.maxMs)) {
-          // 分片满/紧急度切换：守间隔后重新选任务（等待期间状态可能变）
-          await this._waitLazyIdle(urgent);
-          slice = null;
-          continue;
-        }
-        this._lazyQueue.splice(idx, 1);
-        if (!slice) slice = { start: performance.now(), done: 0, urgent, requeue: false };
-        slice.urgent = urgent;
-        if (task.actId === this.act) {
-          this._evictLazy(task.actId, this._lazyFrameBytes(task.actId));
-        }
-        await this._runLazyTask(task, slice);
-        if (slice.requeue) {
-          slice.requeue = false;
-          if (this._lazyCtx && this._lazyCtx.gen === ctx.gen
-            && !this._lazyQueue.includes(task)) {
-            this._lazyQueue.push(task);
-          }
-        }
-        if (task.actId === this.act) this._evictLazy(task.actId, 0);
-        if (this._lazyUrgentAct && !this._lazyPendingActs.has(this._lazyUrgentAct)) {
-          this._lazyUrgentAct = null;
-        }
-      }
-    } finally {
-      this._lazyRunning = false;
-      if (this._lazyQueue.length && this._lazyCtx && this._lazyCtx.gen !== ctx.gen) {
-        // 换肤作废旧队列时新队列可能已排队但被 running 挡住调度，退出后补调度
-        this._scheduleLazy(!!this._lazyUrgentAct);
-      } else if (dragRetry && this._lazyQueue.length) {
-        setTimeout(() => this._scheduleLazy(false), 150);
-      }
-    }
-  }
-
-  // 单帧可见包围盒（64×76 缩略扫描）：编译/补齐时算一次缓存，
-  // 并集/动作盒只合并缓存，不再每轮全帧重扫阻塞首帧与裁切轮询
-  _scanFrameBox(cv) {
-    if (!cv || !this.CW || !this.CH) return null;
-    const cols = 64, rows = 76;
-    if (!this._unionSmall) {
-      this._unionSmall = makeCanvas(cols, rows);
-      this._unionSmallCtx = this._unionSmall.getContext('2d', { willReadFrequently: true });
-    }
-    const sx = this._unionSmallCtx;
-    sx.clearRect(0, 0, cols, rows);
-    sx.drawImage(cv, 0, 0, this.CW, this.CH, 0, 0, cols, rows);
-    const d = sx.getImageData(0, 0, cols, rows).data;
-    let minC = cols, minR = rows, maxC = -1, maxR = -1;
-    for (let r = 0; r < rows; r++) {
-      const base = r * cols;
-      for (let c = 0; c < cols; c++) {
-        if (d[(base + c) * 4 + 3] > 24) {
-          if (c < minC) minC = c;
-          if (c > maxC) maxC = c;
-          if (r < minR) minR = r;
-          if (r > maxR) maxR = r;
-        }
-      }
-    }
-    return maxC >= 0 ? {
-      x: minC / cols,
-      y: minR / rows,
-      w: (maxC + 1 - minC) / cols,
-      h: (maxR + 1 - minR) / rows
-    } : null;
   }
 
   defaultActionId() {
@@ -1827,6 +1088,8 @@ export class Engine {
       this.canvas.style.width = (totalWc * cssK).toFixed(2) + 'px';
       this.canvas.style.height = (totalHc * cssK).toFixed(2) + 'px';
     }
+    releaseCanvases([this.stage, this.blendBuf, this.blinkBuf, this.scratch]);
+    if (this.blend) { releaseCanvas(this.blend.snap); }
     this.stage = makeCanvas(W, petH);
     this.stageCtx = this.stage.getContext('2d', { willReadFrequently: true });
     this.stageCtx.imageSmoothingQuality = 'high';
@@ -1885,6 +1148,7 @@ export class Engine {
       c2.imageSmoothingEnabled = true;
       c2.imageSmoothingQuality = 'high';
       c2.drawImage(cur, 0, 0, cw, ch, 0, 0, nc.width, nc.height);
+      if (cur !== src) releaseCanvas(cur);
       cur = nc; cw = nc.width; ch = nc.height;
     }
     const out = makeCanvas(tw, th);
@@ -1892,10 +1156,12 @@ export class Engine {
     o.imageSmoothingEnabled = true;
     o.imageSmoothingQuality = 'high';
     o.drawImage(cur, 0, 0, cw, ch, 0, 0, tw, th);
+    if (cur !== src) releaseCanvas(cur);
     return out;
   }
 
   _clearCache(cache) {
+    for (const entry of cache.values()) releaseCacheEntry(entry);
     cache.clear();
     cache._totalBytes = 0;
   }
@@ -1913,6 +1179,7 @@ export class Engine {
     if (prev) {
       cache._totalBytes = Math.max(0, (cache._totalBytes || 0) - (prev._bytes || 0));
       cache.delete(key);
+      releaseCacheEntry(prev);
     }
     const entry = { ...val, _bytes: bytes };
     cache.set(key, entry);
@@ -1923,6 +1190,7 @@ export class Engine {
       const oldestVal = cache.get(oldestKey);
       cache._totalBytes = Math.max(0, cache._totalBytes - (oldestVal?._bytes || 0));
       cache.delete(oldestKey);
+      releaseCacheEntry(oldestVal);
     }
   }
 
@@ -2187,9 +1455,6 @@ export class Engine {
   }
 
   currentFrame(now) {
-    if (this._lazyPendingActs.has(this.act) && this._lazyUrgentAct !== this.act) {
-      this._prioritizeLazy(this.act);
-    }
     const frames = this.actionFrames.get(this.act) || this.actionFrames.values().next().value;
     if (!frames || !frames.length) return null;
     if (frames.length === 1) return frames[0];
@@ -2278,8 +1543,6 @@ export class Engine {
 
   setAction(key, now = nowSec(), opts = {}) {
     if (!this.hasAction(key)) return false;
-    this._actUsedAt.set(key, now);
-    if (this._lazyPendingActs.has(key)) this._prioritizeLazy(key);
     const meta = this.getActionMeta(key);
     const { range: dwellRange, hasDwellOv, hasGlobalSwitch } = this.dwellRangeFor(key);
     const isOne = meta && meta.category === 'oneshot';
@@ -3056,7 +2319,7 @@ export class Engine {
       bb.globalAlpha = 1;
       st.clearRect(0, 0, W, petH);
       st.drawImage(this.blendBuf, 0, 0);
-      if (t >= 1) this.blend = null;
+      if (t >= 1) { releaseCanvas(this.blend.snap); this.blend = null; }
     }
 
     const meta = this.getActionMeta(this.act);
@@ -3095,7 +2358,7 @@ export class Engine {
     this._stageMaskKey = (!directDragDrawn && !this.dragging && !this.phys && !this.blend
       && Math.abs(sway) <= 0.2 && Math.abs(tilt) <= 0.002
       && this.squashK >= 0.995 && !this.portal)
-      ? `${this.charRev}|${this.act}#${frame.idx}v${frame._v || 0}@${this.W}x${this.H}+${padL},${padT},${this.spinPadR},${this.spinPadB}@${mirror}`
+      ? `${this.charRev}|${this.act}#${frame.idx}@${this.W}x${this.H}+${padL},${padT},${this.spinPadR},${this.spinPadB}@${mirror}`
       : '';
     ctx.save();
     ctx.translate(padL, padT);
@@ -3148,6 +2411,12 @@ export class Engine {
       ? _mFxRawRegs.filter(r => r && r.enabled !== false && isMicroOverlayFxMode(r.mode) && Array.isArray(r.box) && r.box.length >= 4
         && (_cryBound || !isUneditedDefaultTearsRegion(r)))
       : [];
+    // 提醒有文字但当前动作没配提醒牌选区：按默认框兜底举牌，文字不丢失
+    // （关掉的 board / noDefaultBoard / 整组关闭时 fallback 返回 null，尊重用户配置）
+    if (this.board && this.board.text) {
+      const _fb = fallbackBoardRegion(_mFxRawRegs, _mFxCfg);
+      if (_fb) _mFxRegs.push(_fb);
+    }
     if (_mFxRegs.length) {
       const phrases = (Array.isArray(this.signPhrases) && this.signPhrases.length) ? this.signPhrases : SIGN_PHRASES;
       const boardTxt = this.board && this.board.text
@@ -3196,17 +2465,49 @@ export class Engine {
     return frameIdx >= startIdx && frameIdx <= launchIdx;
   }
 
+  // 单帧可见包围盒（64×76 缩略扫描）：并集/动作盒逐帧扫描后合并，
+  // 结果由 unionContentBox/actionContentBox 按帧表身份缓存
+  _scanFrameBox(cv) {
+    if (!cv || !this.CW || !this.CH) return null;
+    const cols = 64, rows = 76;
+    if (!this._unionSmall) {
+      this._unionSmall = makeCanvas(cols, rows);
+      this._unionSmallCtx = this._unionSmall.getContext('2d', { willReadFrequently: true });
+    }
+    const sx = this._unionSmallCtx;
+    sx.clearRect(0, 0, cols, rows);
+    sx.drawImage(cv, 0, 0, this.CW, this.CH, 0, 0, cols, rows);
+    const d = sx.getImageData(0, 0, cols, rows).data;
+    let minC = cols, minR = rows, maxC = -1, maxR = -1;
+    for (let r = 0; r < rows; r++) {
+      const base = r * cols;
+      for (let c = 0; c < cols; c++) {
+        if (d[(base + c) * 4 + 3] > 24) {
+          if (c < minC) minC = c;
+          if (c > maxC) maxC = c;
+          if (r < minR) minR = r;
+          if (r > maxR) maxR = r;
+        }
+      }
+    }
+    return maxC >= 0 ? {
+      x: minC / cols,
+      y: minR / rows,
+      w: (maxC + 1 - minC) / cols,
+      h: (maxR + 1 - minR) / rows
+    } : null;
+  }
+
   /** 所有动作帧不透明像素的并集包围盒（相对画布 CW×CH 的 0~1 比例）。
    *  用于安卓静态窗口裁切：换动作/换帧窗口尺寸不变，避免画面弹跳 */
   unionContentBox() {
     if (this._unionBoxFrames === this.actionFrames) return this._unionBox;
-    // 合并逐帧缓存盒（编译/补齐时已扫描），占位帧暂以首帧盒计，
-    // 补齐排空后帧表身份变更触发按完整帧重合并；不再全帧重扫
+    // 逐帧扫描合并（结果按帧表身份缓存，见上方 _unionBoxFrames）
     let box = null;
     for (const frames of this.actionFrames.values()) {
       for (const f of frames) {
         if (!f || !f.canvas) continue;
-        box = unionBoxes(box, f._box !== undefined ? f._box : this._scanFrameBox(f.canvas));
+        box = unionBoxes(box, this._scanFrameBox(f.canvas));
       }
     }
     this._unionBoxFrames = this.actionFrames;

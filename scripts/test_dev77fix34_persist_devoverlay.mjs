@@ -155,7 +155,7 @@ ok(main.includes('S.ring && bridge.isDesktop()'), '圆环判定区仅桌面有�
 const engine = read('../src/js/engine/engine.js');
 ok(engine.includes('_headBoxNow(now)') && engine.includes('headRegionNorm(now'),
   'engine判定与显示共用_headBoxNow');
-eq((engine.match(/eyeBoxes\.get/g) || []).length, 6, '眼框选取只在共用helper+气泡锚点(各idx/#0两处)+懒加载编译缓存两处');
+eq((engine.match(/eyeBoxes\.get/g) || []).length, 4, '眼框选取只在共用helper+气泡锚点(各idx/#0两处;懒加载回退后无编译缓存选取)');
 const setup = read('../src/js/panel/page_setup.js');
 ok((setup.match(/摸头判定区/g) || []).length >= 2, '设置文案双端说明新增显示');
 ok((setup.match(/1\.3R/g) || []).length >= 2, '设置文案说明触发半径');

@@ -46,6 +46,8 @@ html, body {
 #bar.dragging-pass {
   pointer-events: none;
   opacity: 0.86;
+  /* 框选拖动中工具栏吸附选区下方跟随：left/top 不做过渡，免得拖尾跟不上选区 */
+  transition: opacity 0.12s ease;
 }
 
 #bar .tools { display: flex; gap: 4px; }

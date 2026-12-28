@@ -1,7 +1,7 @@
 // 角色助手：OBB 旋转框几何计算、命中测试与微动/眼眶覆盖层绘制
 import { EYE_FIXED, EYE_FIXED_BY_SKIN, MICRO_MOTION, MICRO_MOTION_BY_SKIN } from '../config.js';
 import { normDeg } from '../shared/math.js';
-import { ALL_MICRO_MODES, MICRO_DEFORM_MODES, MICRO_MODE_LABELS, defaultFxTrigger, drawMicroFxRegion, isFxTrigger, isMicroFxMode, isMicroOverlayFxMode, isMicroScratchMode, isMicroTriggeredFxMode, resolveFxTrigger, withDefaultTearsRegion, isUneditedDefaultTearsRegion } from '../shared/micro_fx.js';
+import { ALL_MICRO_MODES, MICRO_DEFORM_MODES, MICRO_MODE_LABELS, defaultFxTrigger, drawMicroFxRegion, isFxTrigger, isMicroFxMode, isMicroOverlayFxMode, isMicroScratchMode, isMicroTriggeredFxMode, resolveFxTrigger, withDefaultTearsRegion, isUneditedDefaultTearsRegion, withDefaultBoardRegion } from '../shared/micro_fx.js';
 import { MAX_EYE_GROUPS, eyeBoxGroup, resolveBlinkGroupTiming } from '../eyes.js';
 import { CS, clamp, isBuiltinDazhuang, isFirstVariant, isLegacySharedEdit, legacySharedApplies, variantOverride , $ } from './state.js';
 import { markDirtyAndScheduleAutoSave, updateExportBox } from './history.js';
@@ -80,12 +80,18 @@ export function effectiveMicroMotionCfg(act, frameIdx = CS.curFrameIdx) {
 export function isCryBoundAction(actId = CS.curActId) {
   return !!(actId && CS.curSpec && CS.curSpec.bindings && CS.curSpec.bindings.cry === actId);
 }
+export function isRemindBoardBoundAction(actId = CS.curActId) {
+  return !!(actId && CS.curSpec && CS.curSpec.bindings && CS.curSpec.bindings.remindBoard === actId);
+}
 export function microRegionsOf(cfg, actId = CS.curActId) {
   const cryBound = isCryBoundAction(actId);
   // 非 cry 动作 regions 已空但顶层 compat 字段残留默认泪珠时不按单框复活
   if (!cryBound && cfg && typeof cfg === 'object' && Array.isArray(cfg.regions)
     && !cfg.regions.length && isUneditedDefaultTearsRegion({ ...cfg, defaultFx: true })) return [];
-  return withDefaultTearsRegion(microRegionsOfRaw(cfg), cryBound);
+  const regs = withDefaultTearsRegion(microRegionsOfRaw(cfg), cryBound);
+  // 提醒举牌绑定动作无 board 选区时补虚拟提醒牌，助手预览常显例牌可调位置
+  return withDefaultBoardRegion(regs, isRemindBoardBoundAction(actId),
+    !!(cfg && typeof cfg === 'object' && cfg.noDefaultBoard === true));
 }
 function microRegionsOfRaw(cfg) {
   if (!cfg || typeof cfg !== 'object') return [];
@@ -148,7 +154,8 @@ export function ensureEditableMicroCfg(act, frameIdx = CS.curFrameIdx, forcePerF
     period: Number.isFinite(eff.period) ? eff.period : 3,
     angle: Number.isFinite(Number(eff.angle)) ? Number(eff.angle) : 0,
     box: Array.isArray(eff.box) ? eff.box.slice() : [0.30, 0.55, 0.70, 0.98],
-    regions: microRegionsOf(eff, act && act.id)
+    regions: microRegionsOf(eff, act && act.id),
+    ...(eff.noDefaultBoard === true ? { noDefaultBoard: true } : {})
   };
   const perFrame = (forcePerFrame === null)
     ? isMicroPerFrameMode(act)
@@ -165,7 +172,8 @@ export function ensureEditableMicroCfg(act, frameIdx = CS.curFrameIdx, forcePerF
         period: Number.isFinite(e.period) ? e.period : 3,
         angle: Number.isFinite(Number(e.angle)) ? Number(e.angle) : 0,
         box: Array.isArray(e.box) ? e.box.slice() : [0.30, 0.55, 0.70, 0.98],
-        regions: microRegionsOf(e, act && act.id)
+        regions: microRegionsOf(e, act && act.id),
+        ...(e.noDefaultBoard === true ? { noDefaultBoard: true } : {})
       };
     });
     ov.microMotion = { ...next, list };
@@ -593,6 +601,7 @@ export function applyMicroInputs(scope = 'all') {
         $('chkMicroAlwaysOn').checked = reg.alwaysOn;
       } else { delete reg.alwaysOn; delete reg.trigger; }
     }
+    if (reg.mode === 'board') delete slot.noDefaultBoard;
     slot.enabled = slot.regions.some(r => r.enabled !== false);
     syncMicroCompat(slot, act.id);
   }

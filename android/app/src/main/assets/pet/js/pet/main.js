@@ -2,7 +2,7 @@
 import { bridge } from '../bridge.js';
 import { loadConfig, serializeConfig, getActiveCharState, setActiveCharState, todayStr, DEFAULT_SKIN, SCALE_MIN, SCALE_MAX, SIZE_MIN, SIZE_MAX, DEFAULT_SIZE, effectiveScaleBoundsForMetrics, resolveCharEffectiveMetrics } from '../config.js';
 import { BUILTIN_DAZHUANG, isTriggerAction } from '../character.js';
-import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget, syncLazyPause } from './state.js';
+import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget } from './state.js';
 import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorOverlap, headLine, footLine, petReachable, defaultSeat, mySlot, recallPet, seatBottomY, applyResizeKeepAnchor, rollDailyStatsIfNeeded, clampToVisibleMonitors } from './geometry.js';
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
 import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
@@ -270,7 +270,6 @@ export async function boot() {
   if (!S.attached) S.attached = { kind: 'taskbar' };
   S.ready = true;
   document.addEventListener('visibilitychange', () => {
-    syncLazyPause();
     if (document.hidden || S.hidden) {
       stopLayoutPoll();
     } else {
@@ -759,7 +758,7 @@ export function bindEvents() {
   };
   canvas.addEventListener('lostpointercapture', onDragInterrupt);
   window.addEventListener('blur', onDragInterrupt);
-  document.addEventListener('visibilitychange', () => { syncLazyPause(); if (document.hidden) abortDrag(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) abortDrag(); });
   const openSettingsFromRightClick = () => {
     // 多只大壮：点任意一只右键都能出菜单（面板为全局设置）
     if (!S.cfg || !S.cfg.pet.right_click) return;
@@ -836,11 +835,8 @@ export function bindEvents() {
     bridge.getLayout().then(updateLayoutMeta).catch(() => {});
   });
   bridge.on('fullscreen', p => {
-    // 所有 pet 窗口先置位 + 同步懒帧暂停（额外大壮全屏时也要停编译），
-    // 全屏自动隐藏的决策仍只由主宠统一做并同步状态（S10）
+    if (!IS_MAIN) return; // 全屏隐藏由主宠统一决策并同步状态（S10）
     S.fullscreen = !!(p && p.on);
-    syncLazyPause();
-    if (!IS_MAIN) return;
     const pinTop = !!(S.cfg && S.cfg.pet && S.cfg.pet.pin_topmost);
     if (S.fullscreen && !pinTop && !S.hidden && !S.panelOpen && !S.dragging) {
       S.autoHidden = true;
@@ -934,7 +930,6 @@ export function bindEvents() {
     if (p && p.label && p.label !== LABEL) return;
     S.autoHidden = false;
     S.hidden = true;
-    syncLazyPause();
     stopLayoutPoll();
   });
   // 单实例第二进程/托盘叫回等外部 show：同步前端 hidden 状态，
@@ -943,7 +938,7 @@ export function bindEvents() {
     if (p && p.label && p.label !== LABEL) return;
     S.autoHidden = false;
     if (IS_MAIN) setHidden(false);
-    else { S.hidden = false; syncLazyPause(); bridge.showPet(true).catch(() => {}); }
+    else { S.hidden = false; bridge.showPet(true).catch(() => {}); }
     refreshLayoutNow();
   });
 }
@@ -1035,7 +1030,6 @@ export async function onPanelCmd(p) {
         S.autoHidden = false;
         refreshLayoutNow();
       }
-      syncLazyPause();
     }
     return;
   }
@@ -1117,7 +1111,7 @@ export async function onPanelCmd(p) {
   if (p.cmd === 'recall' || p.cmd === 'show') {
     S.autoHidden = false;
     if (IS_MAIN) setHidden(false);
-    else { S.hidden = false; syncLazyPause(); bridge.showPet(true).catch(() => {}); }
+    else { S.hidden = false; bridge.showPet(true).catch(() => {}); }
     if (p.cmd === 'recall') recallPet('panel');
     return;
   }
@@ -1743,7 +1737,13 @@ export function tickInner(tIn) {
   const maskDue = S.maskForce
     || engine.act !== S.lastMaskAct
     || engine.scale !== S.lastMaskScale
-    || (frameMaskChanged && (!curMaskKey ? (dynamicMask && t - S.maskAt > perfPollInterval(_perf.on, _perf.busy, 0.2)) : true));
+    // 帧变化掩膜回读节流 ≥0.1s：旧口径桌面端每动画帧（真实包
+    // 0.04s/帧=25fps）都全图拷贝+缩放+getImageData+IPC 下发，与
+    // 抢主线程；切动作/缩放/maskForce 仍立即更新，
+    // 帧间穿透判定最多滞后 0.1s（安卓原有 0.12s 节流同理）。
+    || (frameMaskChanged && (!curMaskKey
+      ? (dynamicMask && t - S.maskAt > perfPollInterval(_perf.on, _perf.busy, 0.2))
+      : t - S.maskAt >= perfPollInterval(_perf.on, _perf.busy, 0.1)));
   // 抛飞期间不回读命中掩膜：getImageData 全图回读+IPC 每 0.2s 一次是周期性顿挫源，
   // 飞行中光标命中无意义，落定 finishThrow 已置 maskForce 立即补
   // 命中掩膜：桌面用于原生逐像素点击穿透；安卓用于原生 TouchableRegion（窗口尺寸不变）

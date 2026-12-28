@@ -1,5 +1,6 @@
 // Dev.77-fix3 回归：
-// ①截图工具栏框选拖动中全程屏幕下方，不吸附选区/不跳上方；仅选区覆盖下方才避让。
+// ①截图工具栏：无选区屏幕下方居中；框选拖动中/结束吸附选区下方跟随，
+//   下方放不下才去选区上方，上下都不够钳制工作区底部（fix6 纠正 fix3 恒下方）。
 // ②打字结束保持时长可调（默认 3 秒，旧写死 1.2；上限不钳制，pet.ini 往返）。
 // ③默认流泪：助手虚拟泪珠选区可编辑；自定义 warn/cry 特效覆盖默认粒子。
 // ④泪珠只属于勾选连戳哭泣(cry binding)的动作：其他动作不出现/不实化，
@@ -18,12 +19,15 @@ const ok = (c, m) => { assert.ok(c, m); n++; };
 const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-// ---------- ① 工具栏全程下方 ----------
+// ---------- ① 工具栏跟随选区下方 ----------
 const bar = { width: 560, height: 42 };
 const mon = { left: 0, top: 0, width: 1920, height: 1080, work: { left: 0, top: 0, width: 1920, height: 1032 } };
 const home = computeToolbarPosition(null, bar, mon, null, 10);
 eq(home.slot, 'default-bottom', '无选区下方居中');
-// 框选拖动中：选区从小到大、鼠标在选区下沿逼近工具栏，位置恒定不变
+eq(home.left, (1920 - 560) / 2, '无选区水平居中');
+eq(home.top, 1032 - 42 - 12, '无选区贴工作区下方避任务栏');
+// 框选拖动中：选区从小到大，工具栏始终在选区下方 gap 处、右缘对齐选区，
+// 鼠标位置（avoidPt）不影响位置、不跳上方、不回屏幕下方
 for (const sel of [
   { left: 400, top: 100, right: 900, bottom: 300, width: 500, height: 200 },
   { left: 400, top: 100, right: 1200, bottom: 700, width: 800, height: 600 },
@@ -31,27 +35,38 @@ for (const sel of [
 ]) {
   for (const pt of [null, { x: sel.right, y: sel.bottom }, { x: 960, y: 990 }]) {
     const pos = computeToolbarPosition(sel, bar, mon, pt, 10);
-    eq(pos.left, home.left, '框选拖动中工具栏 left 不变');
-    eq(pos.top, home.top, '框选拖动中工具栏 top 不变（不跳选区上方）');
-    eq(pos.slot, 'default-bottom', '框选拖动中槽位恒定');
+    eq(pos.slot, 'sel-bottom', '框选拖动中吸附选区下方');
+    eq(pos.top, sel.bottom + 10, '拖动中 top = 选区 bottom + gap（跟随）');
+    eq(pos.left, sel.right - bar.width, '拖动中右缘对齐选区');
+    ok(pos.top !== home.top || pos.left !== home.left, '拖动中不恒定屏幕下方');
   }
 }
-// 选区覆盖下方居中、但下方左右有空：横向避让仍在下方
+// 选区贴任务栏、下方放不下：改选区上方（仍右缘对齐），不压任务栏
 const selCoverCenter = { left: 600, top: 600, right: 1320, bottom: 1032, width: 720, height: 432 };
-const dodged = computeToolbarPosition(selCoverCenter, bar, mon, { x: 960, y: 1000 }, 10);
-eq(dodged.top, home.top, '覆盖居中时仍在屏幕下方横向避让');
-ok(dodged.slot === 'bottom-left' || dodged.slot === 'bottom-right', '横向避让槽位');
-// 选区覆盖整个下方行：去上方居中
+const above = computeToolbarPosition(selCoverCenter, bar, mon, { x: 960, y: 1000 }, 10);
+eq(above.slot, 'sel-top', '下方放不下才去选区上方');
+eq(above.top, 600 - 10 - 42, '上方 top = 选区 top - gap - 栏高');
+eq(above.left, 1320 - bar.width, '上方仍右缘对齐选区');
+ok(above.top + bar.height <= 600, '上方不压选区');
+// 选区覆盖整个下方行：同样去选区上方，水平钳制在屏内
 const selCoverBottom = { left: 0, top: 700, right: 1920, bottom: 1032, width: 1920, height: 332 };
 const up = computeToolbarPosition(selCoverBottom, bar, mon, null, 10);
-eq(up.slot, 'avoid-top', '下方整行被覆盖才去上方');
-ok(up.top < 100, '避让到工作区上方');
-// 近全屏选区上下都覆盖：保持下方（拖动穿透不挡框选）
+eq(up.slot, 'sel-top', '下方整行被覆盖去选区上方');
+eq(up.top, 700 - 10 - 42, '上方位置随选区 top');
+ok(up.left + bar.width <= 1920 - 8, '右缘对齐钳制不出屏');
+// 近全屏选区上下都放不下：钳制工作区底部（屏内可点、不压任务栏）
 const selFull = { left: 0, top: 0, right: 1920, bottom: 1032, width: 1920, height: 1032 };
-eq(computeToolbarPosition(selFull, bar, mon, null, 10).slot, 'default-bottom', '近全屏保持下方');
-// 框选结束（无 avoidPt）与拖动中同位置，不跳
-eq(computeToolbarPosition(selCoverCenter, bar, mon, null, 10).top,
-  computeToolbarPosition(selCoverCenter, bar, mon, { x: 1, y: 1 }, 10).top, '结束与拖动中同高');
+const clamped = computeToolbarPosition(selFull, bar, mon, null, 10);
+eq(clamped.slot, 'sel-clamped', '近全屏钳制工作区底部');
+eq(clamped.top, 1032 - 42 - 8, '钳制 top 在工作区内');
+ok(clamped.top + bar.height <= 1032, '钳制不压任务栏');
+// 框选结束（无 avoidPt）与拖动中同位置，保持选区下方不跳回屏幕下方
+const selMid = { left: 400, top: 100, right: 1200, bottom: 700, width: 800, height: 600 };
+const dragPos = computeToolbarPosition(selMid, bar, mon, { x: 1200, y: 700 }, 10);
+const endPos = computeToolbarPosition(selMid, bar, mon, null, 10);
+eq(endPos.left, dragPos.left, '结束与拖动中 left 一致');
+eq(endPos.top, dragPos.top, '结束与拖动中 top 一致（保持选区下方）');
+eq(endPos.slot, 'sel-bottom', '结束保持选区下方槽位');
 
 // ---------- ② 打字保持时长 ----------
 eq(normalizeTypingHold(undefined), 3, '默认 3 秒');

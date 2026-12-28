@@ -1,4 +1,4 @@
-// 截图选区几何与拖拽调整、橡皮擦标记命中检测、工具栏微信式吸附与躲避鼠标定位
+// 截图选区几何与拖拽调整、橡皮擦标记命中检测、工具栏跟随选区下方吸附定位
 
 export function normalizeSelection(sel, minSize = 4) {
   if (!sel) return null;
@@ -213,18 +213,23 @@ export function monitorWorkRect(monRectCss) {
 }
 
 /**
- * 截图工具栏定位（fix3：全程保持屏幕下方，框选拖动中不吸附选区、不跳上方）：
- * - 默认：当前屏工作区下方居中（避开任务栏），有无选区、框选拖动中/结束都一样；
- * - 仅当选区覆盖下方居中工具栏时才避让：先试下方靠左/靠右（仍在屏幕下方），
- *   都被覆盖才去工作区上方居中；上下都被覆盖（选区近全屏）保持下方居中
- *   （拖动中工具栏 pointer-events 穿透，不挡框选）；
- * - avoidPt（鼠标位置）不再参与定位：旧逻辑鼠标逼近下方槽位就切选区上方，
- *   框选时工具栏来回跳。参数保留兼容调用方。
+ * 截图工具栏定位（fix6，纠正 fix3「恒屏幕下方」）：
+ * - 无选区：当前屏工作区下方居中（避开任务栏）；
+ * - 有选区（框选拖动中与框选结束同一公式）：吸附选区下方跟随，
+ *   top = 选区 bottom + gap，水平与选区右缘对齐并钳制在工作区内
+ *   （选区贴左/右屏边、或比工具栏窄时靠钳制，不出屏、不进任务栏）；
+ * - 仅当选区下方放不下（bottom + gap + 工具栏高超出工作区下界，
+ *   即贴任务栏/屏底）才改到选区上方；上下都放不下（选区近全屏）
+ *   钳制在工作区底部、仍与选区右缘对齐（拖动中 pointer-events
+ *   穿透不挡框选，结束后在屏内可点）；
+ * - avoidPt（鼠标位置）不参与定位：鼠标逼近工具栏不触发跳上方，
+ *   拖动中位置只由选区矩形决定。参数保留兼容调用方。
  */
 export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt = null, gap = 10) {
   const margin = 8;
   const bw = Math.max(1, Number(barSize && barSize.width) || 460);
   const bh = Math.max(1, Number(barSize && barSize.height) || 44);
+  const g = Number.isFinite(gap) ? Math.max(0, gap) : 10;
   const bounds = monitorWorkRect(monRectCss);
   const minX = bounds.left + margin;
   const maxX = Math.max(minX, bounds.left + bounds.width - bw - margin);
@@ -232,25 +237,28 @@ export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt 
   const maxY = Math.max(minY, bounds.top + bounds.height - bh - margin);
   const clampX = x => Math.round(Math.max(minX, Math.min(maxX, x)));
   const clampY = y => Math.round(Math.max(minY, Math.min(maxY, y)));
-  const bottomY = clampY(bounds.top + bounds.height - bh - 12);
-  const centerX = clampX(bounds.left + (bounds.width - bw) * 0.5);
-  const home = { left: centerX, top: bottomY, slot: 'default-bottom' };
-  if (!selRectCss || !(selRectCss.width > 0) || !(selRectCss.height > 0)) return home;
-  const overlapsSel = c => !(
-    c.left + bw <= selRectCss.left || c.left >= selRectCss.right
-    || c.top + bh <= selRectCss.top || c.top >= selRectCss.bottom
-  );
-  if (!overlapsSel(home)) return home;
-  // 选区覆盖下方居中：先在下方横向避让（靠左/靠右），仍保持屏幕下方
-  for (const c of [
-    { left: minX, top: bottomY, slot: 'bottom-left' },
-    { left: maxX, top: bottomY, slot: 'bottom-right' },
-  ]) {
-    if (!overlapsSel(c)) return c;
+  if (!selRectCss || !(selRectCss.width > 0) || !(selRectCss.height > 0)) {
+    return {
+      left: clampX(bounds.left + (bounds.width - bw) * 0.5),
+      top: clampY(bounds.top + bounds.height - bh - 12),
+      slot: 'default-bottom'
+    };
   }
-  // 下方整行都被覆盖：去工作区上方居中；上方也被覆盖则保持下方（穿透不挡框选）
-  const topHome = { left: centerX, top: clampY(bounds.top + 12), slot: 'avoid-top' };
-  return overlapsSel(topHome) ? home : topHome;
+  const selRight = Number.isFinite(selRectCss.right)
+    ? selRectCss.right : selRectCss.left + selRectCss.width;
+  const selBottom = Number.isFinite(selRectCss.bottom)
+    ? selRectCss.bottom : selRectCss.top + selRectCss.height;
+  // 水平与选区右缘对齐，钳制在当前屏工作区内（多屏/负坐标同理）
+  const alignedX = clampX(selRight - bw);
+  const belowY = selBottom + g;
+  if (belowY <= maxY) {
+    return { left: alignedX, top: clampY(belowY), slot: 'sel-bottom' };
+  }
+  const aboveY = selRectCss.top - g - bh;
+  if (aboveY >= minY) {
+    return { left: alignedX, top: clampY(aboveY), slot: 'sel-top' };
+  }
+  return { left: alignedX, top: maxY, slot: 'sel-clamped' };
 }
 
 /**
