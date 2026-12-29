@@ -54,7 +54,7 @@ eq(pickDueReminder([{ id: 'x', due: NaN }, { id: 'y' }], W), null, '无效 due �
 // 源码守卫：看门狗/回位/消费误杀/投掷守卫
 const main = readFileSync(new URL('../src/js/pet/main.js', import.meta.url), 'utf8');
 const react = readFileSync(new URL('../src/js/pet/reactions.js', import.meta.url), 'utf8');
-ok(main.includes("setInterval(() => { try { runRemind(now()); } catch (_) {} }, 1000)"), '1 秒看门狗独立驱动提醒');
+ok(main.includes("setInterval(() => { try { runRemind(now()); reportStashAnchor(); } catch (_) {} }, 1000)"), '1 秒看门狗独立驱动提醒');
 ok(main.includes("remindStartGate(S) === 'exit-peek'") && main.includes('exitPeek(true);'), '到期偷看先回位');
 ok(main.includes('!S.remind.consumed && !S.cfg.reminders.some'), '消费后面板保存不误杀投掷阶段');
 ok(!react.includes('S.panelOpen || S.peek'), '旧 panelOpen/peek 门控已移除');

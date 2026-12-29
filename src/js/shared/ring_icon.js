@@ -8,6 +8,7 @@ export function fallbackIconKind(kind, path) {
   const k = String(kind == null ? '' : kind).toLowerCase();
   const p = String(path == null ? '' : path).trim();
   if (k === 'add') return 'plus';
+  if (k === 'stash') return 'box';
   if (k === 'dir' || k === 'folder') return 'folder';
   if (k === 'url' || /^https?:\/\//i.test(p)) return 'globe';
   // .url 快捷方式文件本身是网址入口，兜底画地球比白纸好认
@@ -15,7 +16,7 @@ export function fallbackIconKind(kind, path) {
   return 'file';
 }
 
-/** 是否值得向 Rust 要真图标：网址/添加扇区没有本地图标，直接矢量。 */
+/** 是否值得向 Rust 要真图标：网址/添加/暂存扇区没有本地图标，直接矢量。 */
 export function shouldFetchPathIcon(kind, path) {
   const k = String(kind == null ? '' : kind).toLowerCase();
   const p = String(path == null ? '' : path).trim();

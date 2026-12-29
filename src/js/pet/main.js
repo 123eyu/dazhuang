@@ -5,7 +5,7 @@ import { BUILTIN_DAZHUANG, isTriggerAction } from '../character.js';
 import { canvas, engine, registry, INST, LABEL, IS_MAIN, CLIP_EXPIRE, MUSIC_START, MUSIC_STOP, NOTE_GAP, AUDIO_LOST, S, wall, now, clamp, enqueuePanelCmd, pushWindowRect, log , CLAMP_FRAC, ANDROID_HOLD_OPEN_DUR, RING_DELAY, sleep, isRectBusy, syncDockTarget } from './state.js';
 import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorOverlap, headLine, footLine, petReachable, defaultSeat, mySlot, recallPet, seatBottomY, applyResizeKeepAnchor, rollDailyStatsIfNeeded, clampToVisibleMonitors } from './geometry.js';
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
-import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag } from './ring.js';
+import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag, ringItems } from './ring.js';
 import { exitPeek, maybeSnapEdge, updatePeek, onFolderNew, onSummon, updateCollide, onPointerDown, onPointerMove, pollDragCursor, onPointerUp, onPointerCancel, abortDrag, cancelHold, watchViewport, updatePhysics } from './physics.js';
 import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind } from './reactions.js';
 import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg, isInteractPausingSwitch } from './interact.js';
@@ -17,6 +17,7 @@ import { perfModeOn, perfBusy, perfTickDelayMs, perfRenderInterval, perfPollInte
 import { devOverlayOn, devOverlayRects, drawDevOverlay, devHeadOverlay, ringDevGeometry } from '../shared/dev_overlay.js';
 import { statSaveDue, snapshotUnchanged, persistDelaySec } from '../shared/persist_logic.js';
 import { CROP_MARGIN, visibleBoxRect, unionBoxes } from '../shared/android_crop.js';
+import { stashEntryAction, visibleAnchorRect } from '../shared/stash_logic.js';
 
 // 只有桌面端常驻旋转留白；移动端每帧扩窗会让悬浮窗在拖拽中抖动、偏离手指
 engine._onDragSpinPadSync = () => { if (bridge.isDesktop()) syncDragSpinPad(true); };
@@ -45,6 +46,45 @@ function currentVisibleBox() {
     }
   }
   return box;
+}
+/** 暂存抽屉锚点：当前动作可见像素盒（绿框同源）的屏幕矩形。
+ * Windows 物理像素（逻辑×coordScale），macOS 逻辑点（×1），与 Rust 定位同口径。 */
+export function stashAnchorRect() {
+  try {
+    const isWin = bridge.info && bridge.info.platform === 'windows';
+    return visibleAnchorRect({
+      win: { x: S.x, y: S.y }, lay: layoutNow(), box: currentVisibleBox(),
+      unit: isWin ? (S.coordScale || 1) : 1,
+    });
+  } catch (_) { return null; }
+}
+let _anchorSent = '';
+function reportStashAnchor() {
+  if (!IS_MAIN || !bridge.isDesktop() || !S.ready || S.hidden) return;
+  const a = stashAnchorRect();
+  if (!a) return;
+  const key = [a.x, a.y, a.w, a.h].map(v => Math.round(v)).join(',');
+  if (key === _anchorSent) return;
+  _anchorSent = key;
+  bridge.stashSetAnchor(a);
+}
+// 圆环图标启动预取：fx 窗关后会被销毁、其 JS 缓存不存活，图标缓存放 Rust 侧；
+// 启动空闲时逐个限流预取（不阻塞启动），第一次长按即命中缓存。失败走矢量兜底。
+let _iconPrefetchGen = 0;
+export function prefetchRingIcons(delayMs = 2000) {
+  if (!IS_MAIN || !bridge.isDesktop()) return;
+  const gen = ++_iconPrefetchGen;
+  setTimeout(async () => {
+    if (gen !== _iconPrefetchGen) return;
+    if (S.fullscreen) { prefetchRingIcons(10000); return; } // 全屏游戏不抢，延后一次
+    const items = ringItems().filter(it => it.path && it.kind !== 'add' && it.kind !== 'url'
+      && it.kind !== 'stash' && !/^https?:\/\//i.test(it.path));
+    for (const it of items) {
+      if (gen !== _iconPrefetchGen) return;
+      await bridge.getPathIcon(it.path).catch(() => null);
+      await sleep(120); // 限流串行，不与启动解码抢 CPU/磁盘
+    }
+  }, delayMs);
 }
 // 角色/缩放变化后立即重算裁切；动作切换/拖拽时调用为幂等空操作（结果不变）。
 export function updateAndroidCropNow() {
@@ -261,6 +301,11 @@ export async function boot() {
     } else {
       bridge.registerShotHotkey('').catch(() => false);
     }
+    if (S.cfg.pet.stash_enabled !== 0 && S.cfg.pet.stash_key) {
+      bridge.registerStashHotkey(S.cfg.pet.stash_key).catch(() => false);
+    } else {
+      bridge.registerStashHotkey('').catch(() => false);
+    }
     // 启动时按配置补齐额外的大壮：旧实现只在面板下发 patch 时创建，
     // pet.ini 里 instances=2 重启后一只都不会多出来
     if (bridge.isDesktop() && S.cfg.pet.instances > 0) {
@@ -282,8 +327,9 @@ export async function boot() {
   // 只靠 tick 提醒会过期不触发。1 秒定时器直接驱动 updateRemind
   // （含举牌→投掷阶段推进），不依赖帧循环；仅主宠、开销可忽略。
   if (IS_MAIN && !S._remindTimer) {
-    S._remindTimer = setInterval(() => { try { runRemind(now()); } catch (_) {} }, 1000);
+    S._remindTimer = setInterval(() => { try { runRemind(now()); reportStashAnchor(); } catch (_) {} }, 1000);
   }
+  prefetchRingIcons();
   await bridge.showPet(true);
   log('boot: shown');
   if (!IS_MAIN) reportInstState();
@@ -760,12 +806,15 @@ export function bindEvents() {
   window.addEventListener('blur', onDragInterrupt);
   document.addEventListener('visibilitychange', () => { if (document.hidden) abortDrag(); });
   const openSettingsFromRightClick = () => {
-    // 多只大壮：点任意一只右键都能出菜单（面板为全局设置）
-    if (!S.cfg || !S.cfg.pet.right_click) return;
+    // 桌面右键动作可定义（设置/暂存/关闭），点任意一只右键都能出菜单（不限主宠）；安卓长按面板走 right_click 另一条路，不受影响
+    if (!bridge.isDesktop() || !S.cfg) return;
+    const action = stashEntryAction('right', S.cfg.pet);
+    if (!action) return;
     const t = now();
     if (t - (S.lastRightOpenAt || 0) < 0.25) return;
     S.lastRightOpenAt = t;
-    bridge.openPanel('look');
+    if (action === 'open-stash') bridge.stashToggleDrawer(stashAnchorRect());
+    else bridge.openPanel('look');
   };
   document.addEventListener('contextmenu', e => {
     const t = e.target;
@@ -784,7 +833,7 @@ export function bindEvents() {
     if (e.button !== 2) return;
     const t = e.target;
     if (t && t.closest && t.closest('#panel-root')) return;
-    if (!S.cfg || !S.cfg.pet.right_click) return;
+    if (!S.cfg) return;
     if (now() - (S.rightDownAt || 0) > 1.5) return;
     S.rightDownAt = 0;
     setTimeout(() => {
@@ -801,6 +850,42 @@ export function bindEvents() {
     const dir = e.deltaY > 0 ? -1 : 1;
     changeScale(dir);
   }, { passive: false });
+  // 中键打开暂存抽屉（桌面，可在暂存页关闭；不抢左键互动/拖拽）
+  document.addEventListener('mousedown', e => {
+    if (e.button !== 1 || !bridge.isDesktop() || !S.cfg) return;
+    const t = e.target;
+    if (t && t.closest && t.closest('#panel-root')) return;
+    const midAction = stashEntryAction('middle', S.cfg.pet);
+    if (midAction) {
+      e.preventDefault();
+      if (midAction === 'open-stash') bridge.stashToggleDrawer(stashAnchorRect());
+      else bridge.openPanel('look');
+    }
+  }, true);
+  // 图片文件拖到大壮身上存入暂存箱（Tauri 原生拖放事件；悬停高亮提示）
+  if (bridge.isDesktop()) {
+    const dropBadge = document.createElement('div');
+    dropBadge.textContent = '松手存入暂存箱';
+    dropBadge.style.cssText = 'position:fixed;left:50%;top:8px;transform:translateX(-50%);'
+      + 'background:rgba(37,99,235,.92);color:#fff;font-size:12px;padding:4px 12px;'
+      + 'border-radius:999px;pointer-events:none;display:none;z-index:99;white-space:nowrap';
+    document.body.appendChild(dropBadge);
+    bridge.on('tauri://drag-enter', () => {
+      if (S.cfg && S.cfg.pet.stash_enabled !== 0) dropBadge.style.display = 'block';
+    });
+    bridge.on('tauri://drag-leave', () => { dropBadge.style.display = 'none'; });
+    bridge.on('tauri://drag-drop', async p => {
+      dropBadge.style.display = 'none';
+      if (!S.cfg || S.cfg.pet.stash_enabled === 0) return;
+      const paths = (p && p.paths) || [];
+      if (!paths.length) return;
+      const res = await bridge.stashAddFiles(paths);
+      if (res && res.added > 0) engine.setOSD('info', `已暂存 ${res.added} 张图片`, 0, 2.2);
+      else if (res && res.errors && res.errors.length) {
+        engine.setOSD('info', res.errors[0], 0, 2.6);
+      } else engine.setOSD('info', '图片已在暂存箱里', 0, 2.0);
+    });
+  }
 
   // 广播事件按窗口隔离（S10）：键盘/音量/听歌/剪贴板/吸附只主宠响应，
   // 额外大壮不再跟着一起打字/戴耳机/弹 OSD
@@ -817,6 +902,20 @@ export function bindEvents() {
   bridge.on('summon', p => { if (IS_MAIN) onSummon(p); });
   bridge.on('shot-hotkey', () => {
     if (IS_MAIN && S.cfg && S.cfg.pet && S.cfg.pet.shot_enabled) bridge.startShot();
+  });
+  bridge.on('stash-hotkey', () => {
+    if (IS_MAIN && S.cfg && stashEntryAction('hotkey', S.cfg.pet) === 'open-stash') {
+      bridge.stashToggleDrawer(stashAnchorRect());
+    }
+  });
+  bridge.on('stash-changed', p => {
+    if (!IS_MAIN || !p || (p.kind !== 'text' && p.kind !== 'image')) return;
+    // 全屏/隐藏/拖拽/提醒/圆环时只存不弹，不打扰
+    if (S.hidden || S.fullscreen || S.dragging || S.remind || S.ring) return;
+    engine.setOSD('info', p.kind === 'image' ? '图片已暂存' : '已暂存', 0, 1.6);
+  });
+  bridge.on('stash-paused', p => {
+    if (S.cfg && S.cfg.pet && p) S.cfg.pet.stash_paused = p.paused ? 1 : 0;
   });
   bridge.on('window-sync', p => {
     if (!p) return;
@@ -1101,7 +1200,7 @@ export async function onPanelCmd(p) {
       }
       if ('zzz' in patchPet) engine.zzzEnabled = !!patchPet.zzz;
     }
-    if (Array.isArray(patchRing)) S.cfg.ring = patchRing.slice(0, 7);
+    if (Array.isArray(patchRing)) { S.cfg.ring = patchRing.slice(0, 7); prefetchRingIcons(300); }
     if (applyInstCollidePatch(S.cfg.pet, patchPet)) {
       S.instAt = 0;
       if (S.cfg.pet.inst_collide === 0) S.collide.vx = 0;
@@ -1230,7 +1329,7 @@ export async function onPanelCmd(p) {
         if (patch.reminderOps) S.cfg.reminders = applyReminderOps(S.cfg.reminders, patch.reminderOps);
         else if (Array.isArray(patch.reminders)) S.cfg.reminders = patch.reminders;
         if (patch.nextRemindId) S.cfg.nextRemindId = Math.max(S.cfg.nextRemindId || 0, patch.nextRemindId);
-        if (Array.isArray(patch.ring)) S.cfg.ring = patch.ring.slice(0, 7); // 与面板/圆环上限一致，第 8 项曾可见不可选
+        if (Array.isArray(patch.ring)) { S.cfg.ring = patch.ring.slice(0, 7); prefetchRingIcons(300); } // 与面板/圆环上限一致，第 8 项曾可见不可选
         // 已消费的提醒本就从列表移除（一次性）/推进（每日）：此后任意面板
         // 保存都不能据此误杀投掷阶段；未消费时被用户删掉才结束
         if (S.remind && (charChanged
@@ -1250,6 +1349,12 @@ export async function onPanelCmd(p) {
           const accel = S.cfg.pet.shot_enabled ? (S.cfg.pet.shot_key || 'Ctrl+Alt+S') : '';
           bridge.registerShotHotkey(accel).then(ok => {
             if (accel && !ok) engine.setOSD('info', '截图快捷键注册失败（可能已被占用）', 0, 2.4);
+          }).catch(() => {});
+        }
+        if (petChanged('stash_enabled') || petChanged('stash_key')) {
+          const accel = (S.cfg.pet.stash_enabled !== 0 && S.cfg.pet.stash_key) ? S.cfg.pet.stash_key : '';
+          bridge.registerStashHotkey(accel).then(ok => {
+            if (accel && !ok) engine.setOSD('info', '暂存快捷键注册失败（可能已被占用）', 0, 2.4);
           }).catch(() => {});
         }
         if (petChanged('autostart')) {

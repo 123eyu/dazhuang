@@ -762,6 +762,7 @@ version = "3.0.1-62-Dev.77"
 dependencies = [
  "arboard",
  "hex",
+ "image",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1892,6 +1893,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

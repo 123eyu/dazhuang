@@ -1758,7 +1758,7 @@ await test('Dev.37 统一微动特效架构：移除独立 FX 面板、7 种特�
   const engSrc = fs.readFileSync(path.join(root, 'src/js/engine/engine.js'), 'utf8');
   const emSrc = fs.readFileSync(path.join(root, 'src/js/engine/micro_motion.js'), 'utf8');
   const actSrc = fs.readFileSync(path.join(root, 'src/js/panel/page_actions.js'), 'utf8');
-  const remSrc = fs.readFileSync(path.join(root, 'src/js/panel/page_remind.js'), 'utf8');
+  const remSrc = fs.readFileSync(path.join(root, 'src/js/panel/page_interact.js'), 'utf8');
   const { loadConfig, serializeConfig } = await import(pathToFileURL(path.join(root, 'src/js/config.js')).href);
   const microFx = await import(pathToFileURL(path.join(root, 'src/js/shared/micro_fx.js')).href);
   const sharedMicro = await import(pathToFileURL(path.join(root, 'src/js/shared/micro_motion.js')).href);
@@ -1831,7 +1831,7 @@ await test('Dev.37 统一微动特效架构：移除独立 FX 面板、7 种特�
   assert.equal(cfg2.pet.frame_speed, 1.5);
   assert.deepEqual(cfg2.pet.sign_phrases, ['你好世界', '喝水休息']);
   assert.ok(actSrc.includes('全局切换间隔与播放速度'), '动作页缺少全局切换间隔配置区');
-  assert.ok(remSrc.includes('常驻标牌') && remSrc.includes('id="sign-phrases-text"'), '提醒页缺少常驻标牌配置区');
+  assert.ok(remSrc.includes('常驻标牌') && remSrc.includes('id="sign-phrases-text"'), '互动页缺少常驻标牌配置区（stash4 挪位）');
 });
 
 // Dev.37 额外回归：store.js allowlist、rigid taskbar 与 pointerdown 竞态守卫

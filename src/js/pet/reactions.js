@@ -82,6 +82,9 @@ export function stopMusic(t) {
 export function onClip(p) {
   if (!S.cfg || !S.cfg.pet.clip || S.hidden) return;
   if (!p || !p.text) return;
+  // 暂存箱开启时：提示由 stash-changed 统一弹（已暂存），点大壮不再被吃掉，
+  // 加提醒挪到暂存条目上；暂存关闭时保留旧行为（点我加提醒）
+  if (S.cfg.pet.stash_enabled !== 0 && S.cfg.pet.stash_text !== 0 && !S.cfg.pet.stash_paused) return;
   S.clipText = String(p.text).slice(0, 2000);
   S.clipAt = now();
   engine.setOSD('clip', '已复制，点我加提醒', 0, CLIP_EXPIRE);

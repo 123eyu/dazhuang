@@ -1,6 +1,7 @@
 // 设置面板：头部互动（玩法说明 / 开关 / 阈值 / 台词自定义 / 动作映射 / 统计）
 import { bridge } from '../bridge.js';
 import { fmtDuration, loadConfig } from '../config.js';
+import { SIGN_PHRASES } from '../engine/constants.js';
 import { PS, esc, toast, scheduleSave, saveNow, switchHtml, openModalDialog, save } from './store.js';
 import {
   INTERACT_LINE_CATS, INTERACT_LINE_LABELS, INTERACT_ACTION_SLOTS,
@@ -109,6 +110,9 @@ export function renderInteract() {
         ${SWITCH_ROWS.map(([k, label, desc]) => k === 'enabled' ? `
         <div class="row"><div class="grow"><div class="label">${label}</div><div class="desc">${desc}</div></div>${switchHtml(!!c[k], 'interact:' + k)}</div>` : `
         <div class="row ia-dep-row${off ? ' ia-disabled' : ''}"><div class="grow"><div class="label">${label}</div><div class="desc">${desc}</div></div>${switchHtml(!!c[k], 'interact:' + k, off).replace('data-tag=', 'data-ia-dep data-tag=')}</div>`).join('')}
+        ${mobile ? '' : `
+        <div class="row"><div class="grow"><div class="label">贴边偷看</div><div class="desc">靠近屏幕四边时半露头偷偷眨眼，点击或拖出即恢复</div></div>${switchHtml(!!p.snap_edge, 'snap_edge')}</div>
+        <div class="row"><div class="grow"><div class="label">打字结束保持时长（秒）</div><div class="desc">停打后打字表情保持这么久再切回原动作，默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="typing-hold" step="0.5" min="0" value="${Number.isFinite(Number(p.typing_hold)) && Number(p.typing_hold) > 0 ? Number(p.typing_hold) : 3}" aria-label="打字结束保持时长秒"></div>`}
         <div class="row"><div class="grow"><div class="label">犯困冒 Z</div><div class="desc">犯困、打盹时头顶飘出 Z 气泡</div></div>${switchHtml(p.zzz !== 0, 'zzz')}</div>
         ${mobile ? '' : `
         <div class="row"><div class="grow"><div class="label">围观新建文件夹</div><div class="desc">桌面新建文件夹时偷偷传送过来围观（支持 OneDrive 重定向桌面）</div></div>${switchHtml(!!p.peek_folder, 'peek_folder')}</div>
@@ -127,6 +131,15 @@ export function renderInteract() {
           <input class="input num-inline" type="number" id="ia-cry" data-ia-dep${dep} min="3" max="30" step="1" value="${c.cryAt}"></div>
         <div class="row"><div class="grow"><div class="label">按压时长（秒）</div><div class="desc">按住头不动多久触发抗议（0.3~2）</div></div>
           <input class="input num-inline" type="number" id="ia-press" data-ia-dep${dep} min="0.3" max="2" step="0.1" value="${c.pressDur}"></div>
+      </div>
+      <div class="section setting-group">
+        <div class="section-title">常驻标牌</div>
+        <div class="hint" style="margin-bottom:6px">举牌作为日常动作时轮换显示的文案，每行一条。</div>
+        <textarea class="input" id="sign-phrases-text" rows="5" placeholder="每行一条标牌文案">${esc((Array.isArray(PS.cfg.pet.sign_phrases) && PS.cfg.pet.sign_phrases.length ? PS.cfg.pet.sign_phrases : SIGN_PHRASES).join('\n'))}</textarea>
+        <div class="btn-row" style="margin-top:8px">
+          <button class="btn primary" id="sign-phrases-save">保存标牌文案</button>
+          <button class="btn ghost" id="sign-phrases-reset">恢复默认</button>
+        </div>
       </div>
       <div class="${depSec}">
         <div class="section-title">台词自定义</div>
@@ -227,7 +240,7 @@ export function renderInteract() {
         el.addEventListener('click', () => {
           const tag = el.dataset.tag || '';
           const val = !el.classList.contains('on');
-          if (tag === 'zzz' || tag === 'peek_folder' || tag === 'inst_collide') {
+          if (tag === 'zzz' || tag === 'peek_folder' || tag === 'inst_collide' || tag === 'snap_edge') {
             el.classList.toggle('on', val);
             el.setAttribute('aria-checked', val ? 'true' : 'false');
             PS.cfg.pet[tag] = val ? 1 : 0;
@@ -255,6 +268,32 @@ export function renderInteract() {
           scheduleSave();
         });
       });
+      const thInput = scope.querySelector('#typing-hold');
+      if (thInput) thInput.addEventListener('change', () => {
+        const n = Number(thInput.value);
+        // 只防无效值（空/非数/<=0 回默认 3），上限不钳制
+        PS.cfg.pet.typing_hold = (Number.isFinite(n) && n > 0) ? n : 3;
+        thInput.value = PS.cfg.pet.typing_hold;
+        scheduleSave();
+      });
+      const spSave = scope.querySelector('#sign-phrases-save');
+      const spReset = scope.querySelector('#sign-phrases-reset');
+      const spText = scope.querySelector('#sign-phrases-text');
+      if (spSave && spText) {
+        spSave.addEventListener('click', () => {
+          const lines = spText.value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+          PS.cfg.pet.sign_phrases = lines.length ? lines : SIGN_PHRASES.slice();
+          spText.value = PS.cfg.pet.sign_phrases.join('\n');
+          saveNow().then(() => toast('常驻标牌文案已保存'));
+        });
+      }
+      if (spReset && spText) {
+        spReset.addEventListener('click', () => {
+          PS.cfg.pet.sign_phrases = SIGN_PHRASES.slice();
+          spText.value = PS.cfg.pet.sign_phrases.join('\n');
+          saveNow().then(() => toast('已恢复默认常驻标牌文案'));
+        });
+      }
       const refreshLineChips = () => {
         for (const cat of INTERACT_LINE_CATS) {
           const chip = scope.querySelector(`[data-line-src="${cat}"]`);

@@ -9,6 +9,8 @@ export const PANEL_PET_FIELDS = [
   'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'shot_key',
   'summon_menu', 'instances', 'inst_collide', 'perf_mode', 'dev_overlay', 'proxy_mode', 'proxy_url', 'char_order',
+  'right_action', 'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused',
+  'stash_text_max', 'stash_image_max', 'stash_key', 'stash_middle', 'middle_action', 'stash_ring', 'typing_hold',
   'switch_min', 'switch_max', 'frame_speed', 'sign_phrases', 'interact',
   // 角色维度字段（此前未进 keep 清单，播放节奏保存实际丢失，一并纳入）
   'variant_order', 'hip', 'sock_black', 'action_dur', 'action_dwell', 'action_weight',

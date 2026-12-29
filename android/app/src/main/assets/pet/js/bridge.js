@@ -297,9 +297,96 @@ export const bridge = {
     try { await TAURI.core.invoke('close_shot'); } catch (e) { /* 忽略 */ }
   },
 
+  async pinShot(w, h, rgba, x, y) {
+    if (!hasTauri) return false;
+    const buf = rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba);
+    try {
+      return await TAURI.core.invoke('pin_shot', buf, {
+        headers: { 'x-w': String(w), 'x-h': String(h), 'x-x': String(x | 0), 'x-y': String(y | 0) }
+      });
+    } catch (e) { return false; }
+  },
+
   async registerShotHotkey(accel) {
     if (!hasTauri) return false;
     try { return await TAURI.core.invoke('register_shot_hotkey', { accel }); } catch (e) { return false; }
+  },
+
+  // ---------- 暂存箱（仅桌面 Tauri；安卓无此能力，全部干净 no-op） ----------
+  async registerStashHotkey(accel) {
+    if (!hasTauri) return false;
+    try { return await TAURI.core.invoke('register_stash_hotkey', { accel }); } catch (e) { return false; }
+  },
+
+  async stashList() {
+    if (!hasTauri) return { items: [], dir: '' };
+    try { return await TAURI.core.invoke('stash_list'); } catch (e) { return { items: [], dir: '' }; }
+  },
+
+  async stashCopy(id) {
+    if (!hasTauri) return false;
+    try { await TAURI.core.invoke('stash_copy', { id }); return true; } catch (e) { return false; }
+  },
+
+  async stashDelete(id) {
+    if (!hasTauri) return false;
+    try { await TAURI.core.invoke('stash_delete', { id }); return true; } catch (e) { return false; }
+  },
+
+  async stashPin(id, pinned) {
+    if (!hasTauri) return false;
+    try { await TAURI.core.invoke('stash_pin', { id, pinned: !!pinned }); return true; } catch (e) { return false; }
+  },
+
+  async stashClear(keepPinned) {
+    if (!hasTauri) return false;
+    try { await TAURI.core.invoke('stash_clear', { keepPinned: !!keepPinned }); return true; } catch (e) { return false; }
+  },
+
+  async stashAddImage(w, h, rgba, source) {
+    if (!hasTauri) return false;
+    const buf = rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba);
+    try {
+      return await TAURI.core.invoke('stash_add_image', buf, {
+        headers: { 'x-w': String(w), 'x-h': String(h), 'x-source': String(source || 'drop') }
+      });
+    } catch (e) { return false; }
+  },
+
+  async stashAddFiles(paths) {
+    if (!hasTauri) return { added: 0, errors: [] };
+    try { return await TAURI.core.invoke('stash_add_files', { paths }); }
+    catch (e) { return { added: 0, errors: [String(e)] }; }
+  },
+
+  async stashSetPaused(paused) {
+    if (!hasTauri) return;
+    try { await TAURI.core.invoke('stash_set_paused', { paused: !!paused }); } catch (e) { /* 忽略 */ }
+  },
+
+  async stashOpenDrawer(anchor) {
+    if (!hasTauri) return false;
+    try { await TAURI.core.invoke('stash_open_drawer', { anchor: anchor || null }); return true; } catch (e) { return false; }
+  },
+
+  async stashSetAnchor(anchor) {
+    if (!hasTauri || !anchor) return;
+    try { await TAURI.core.invoke('stash_set_anchor', { anchor }); } catch (e) { /* 忽略 */ }
+  },
+
+  async stashDrawerDragging(on) {
+    if (!hasTauri) return;
+    try { await TAURI.core.invoke('stash_drawer_dragging', { on: !!on }); } catch (e) { /* 忽略 */ }
+  },
+
+  async stashCloseDrawer() {
+    if (!hasTauri) return;
+    try { await TAURI.core.invoke('stash_close_drawer'); } catch (e) { /* 忽略 */ }
+  },
+
+  async stashToggleDrawer(anchor) {
+    if (!hasTauri) return false;
+    try { return await TAURI.core.invoke('stash_toggle_drawer', { anchor: anchor || null }); } catch (e) { return false; }
   },
 
   // ---------- 桌面右键菜单 ----------

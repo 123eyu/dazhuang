@@ -46,5 +46,6 @@ ok(main.includes('engine.fxSwitches'), '主循环同步特效开关');
 const panel = fs.readFileSync(path.join(root, 'src/js/panel/page_interact.js'), 'utf8');
 for (const k of ['fxEmotion', 'fxAmbient', 'fxFeedback']) ok(panel.includes(k), '面板开关 ' + k);
 const remind = fs.readFileSync(path.join(root, 'src/js/panel/page_remind.js'), 'utf8');
-ok(remind.indexOf('提醒列表') < remind.indexOf('常驻标牌'), '常驻标牌在提醒页最底部');
+ok(!remind.includes('常驻标牌'), '常驻标牌已移出提醒页（stash4）');
+ok(panel.indexOf('常驻标牌') > 0 && panel.indexOf('常驻标牌') < panel.indexOf('section-title">台词自定义'), '常驻标牌在互动页台词区以上');
 console.log(`test_interact28_hover_fx_switches: ${n} assertions passed`);

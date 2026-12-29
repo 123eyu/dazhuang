@@ -4,7 +4,7 @@ import { engine, S, now, clamp, pushWindowRect, log  } from './state.js';
 import { monitorAt, clampToVisibleMonitors } from './geometry.js';
 import { layoutNow, moveWindow } from './seat.js';
 import { clearDragRaf, cancelHold } from './physics.js';
-import { pickUserLoopAction } from './main.js';
+import { pickUserLoopAction, stashAnchorRect } from './main.js';
 
 // ---------- 圆环快捷菜单 ----------
 const RING_R = 112;
@@ -25,6 +25,10 @@ export function ringItems() {
       label: raw.replace(/\s+/g, ' ').slice(0, 24) || (kind === 'url' ? '网址' : '文件')
     };
   });
+  // 暂存扇区可选（默认关）：插在快捷项之后、「添加」之前，不打乱快捷项索引
+  if (S.cfg && S.cfg.pet && S.cfg.pet.stash_enabled !== 0 && S.cfg.pet.stash_ring) {
+    list.push({ kind: 'stash', label: '暂存' });
+  }
   list.push({ kind: 'add', label: '添加' });
   return list;
 }
@@ -113,6 +117,7 @@ export function resolveRing() {
   const it = r.items[r.active];
   if (!it) return;
   if (it.kind === 'add') { bridge.openPanel('ring'); return; }
+  if (it.kind === 'stash') { bridge.stashToggleDrawer(stashAnchorRect()); return; }
   const item = (S.cfg.ring || [])[r.active];
   if (!item || !item.path) return;
   bridge.openPath(item.path).then(ok => {

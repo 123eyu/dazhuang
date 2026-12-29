@@ -13,6 +13,7 @@ import { renderRing } from './page_ring.js';
 import { renderSetup } from './page_setup.js';
 import { renderHelp, openHelpModal } from './page_help.js';
 import { renderInteract } from './page_interact.js';
+import { renderStash } from './page_stash.js';
 
 registerHelpOpener(openHelpModal);
 registerPageRenderers({
@@ -24,6 +25,7 @@ registerPageRenderers({
   setup: renderSetup,
   help: renderHelp,
   interact: renderInteract,
+  stash: renderStash,
 });
 
 export async function initPanel(container, opts = {}) {
@@ -98,6 +100,13 @@ export async function initPanel(container, opts = {}) {
       bridge.takePanelPrefill().catch(() => null);
       switchPage('remind');
     }
+  });
+  bridge.on('stash-changed', () => {
+    if (PS.page === 'stash' && PS._stashRefresh) PS._stashRefresh();
+  });
+  bridge.on('stash-paused', async p => {
+    if (PS.cfg && PS.cfg.pet && p) PS.cfg.pet.stash_paused = p.paused ? 1 : 0;
+    if (PS.page === 'stash') { await reload(); await render(); }
   });
   bridge.on('update-progress', p => {
     if (!p) return;

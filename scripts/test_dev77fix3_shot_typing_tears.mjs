@@ -83,7 +83,7 @@ ok(serializeConfig(cfg).includes('typing_hold = 12'), 'ini 写回往返');
 const reactions = read('../src/js/pet/reactions.js');
 ok(reactions.includes('normalizeTypingHold'), '运行时读配置时长');
 ok(!reactions.includes('TYPING_HOLD'), '写死 1.2 常量已移除');
-ok(read('../src/js/panel/page_setup.js').includes('typing-hold'), '面板有可调输入');
+ok(read('../src/js/panel/page_interact.js').includes('typing-hold'), '互动页有可调输入（stash4 挪位）');
 
 // ---------- ③ 默认流泪 ----------
 const def = defaultTearsRegion();

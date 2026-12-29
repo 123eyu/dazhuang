@@ -1,6 +1,7 @@
 // 大壮桌宠 · 全平台版后端（Windows / macOS）
 mod characters;
 mod config;
+mod stash;
 mod updater;
 // 非全屏置顶 Z 序决策纯逻辑（win.rs 使用；其他平台仅编译不调用）
 #[allow(dead_code)]
@@ -63,7 +64,7 @@ use std::time::Duration;
 #[cfg(not(windows))]
 use tauri::LogicalPosition;
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -114,10 +115,27 @@ pub struct AppState {
     pub desired_rects: Mutex<HashMap<String, (i32, i32, f64, f64)>>,
     pub hotkey: Mutex<String>,
     pub shot_hotkey: Mutex<String>,
+    pub stash_hotkey: Mutex<String>,
+    pub stash_paused: AtomicBool,
+    pub stash_on: AtomicBool,
+    pub stash_text_on: AtomicBool,
+    pub stash_image_on: AtomicBool,
+    pub stash_text_max: AtomicU64,
+    pub stash_image_max: AtomicU64,
+    /// 暂存抽屉锚点：当前动作可见像素盒屏幕矩形 (x,y,w,h)，pet 上报；托盘开抽屉也贴可见像素
+    pub stash_anchor: Mutex<Option<(f64, f64, f64, f64)>>,
+    /// 圆环真图标缓存（fx 窗销毁后 JS 缓存不存活，缓存放 Rust 进程级）
+    pub path_icon_cache: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// 抽屉拖动中/刚拖完时刻：原生拖拽短暂失焦不关抽屉
+    pub stash_drawer_dragging: AtomicBool,
+    pub stash_drawer_drag_ended_ms: AtomicU64,
     /// 飞袜窗口来源仲裁（M17）：单 sock 窗口多只桌宠共用，记录当前
     /// owner 窗口 label 与代次；非 owner 的 hide/move 不得干扰在飞的袜子
     pub sock_owner: Mutex<Option<(String, u64)>>,
     pub shot: Mutex<Option<ShotData>>,
+    /// 截图钉图：label -> (PNG 字节, 原始宽, 原始高, 当前缩放)；关窗即移除释放
+    pub pin_images: Mutex<HashMap<String, (Vec<u8>, u32, u32, f64)>>,
+    pub pin_seq: AtomicU64,
 }
 
 impl AppState {
@@ -157,8 +175,21 @@ impl AppState {
             desired_rects: Mutex::new(HashMap::new()),
             hotkey: Mutex::new(String::new()),
             shot_hotkey: Mutex::new(String::new()),
+            stash_hotkey: Mutex::new(String::new()),
+            stash_paused: AtomicBool::new(false),
+            stash_on: AtomicBool::new(true),
+            stash_text_on: AtomicBool::new(true),
+            stash_image_on: AtomicBool::new(true),
+            stash_text_max: AtomicU64::new(stash::TEXT_MAX_DEFAULT),
+            stash_image_max: AtomicU64::new(stash::IMAGE_MAX_DEFAULT),
+            stash_anchor: Mutex::new(None),
+            path_icon_cache: Mutex::new(std::collections::HashMap::new()),
+            stash_drawer_dragging: AtomicBool::new(false),
+            stash_drawer_drag_ended_ms: AtomicU64::new(0),
             sock_owner: Mutex::new(None),
             shot: Mutex::new(None),
+            pin_images: Mutex::new(HashMap::new()),
+            pin_seq: AtomicU64::new(0),
         }
     }
 
@@ -490,8 +521,17 @@ fn app_version() -> &'static str {
 fn apply_switches(state: &AppState, text: &str) {
     let key = ini_bool(text, "key_log", true);
     let clip = ini_bool(text, "clip", true);
+    let stash_on = ini_bool(text, "stash_enabled", true) && !ini_bool(text, "stash_paused", false);
+    let stash_text = ini_bool(text, "stash_text", true);
+    let stash_image = ini_bool(text, "stash_image", true);
     state.key_log.store(key, Ordering::Relaxed);
-    state.clip_on.store(clip, Ordering::Relaxed);
+    // clip_on = 剪贴板监听是否需要工作（提醒或暂存任一开启）；分项门控在 worker 内
+    state.clip_on.store(
+        clip || (ini_bool(text, "stash_enabled", true)
+            && !ini_bool(text, "stash_paused", false)
+            && (ini_bool(text, "stash_text", true) || ini_bool(text, "stash_image", true))),
+        Ordering::Relaxed,
+    );
     state.music_on.store(ini_bool(text, "music", true), Ordering::Relaxed);
     state
         .peek_folder
@@ -506,10 +546,36 @@ fn apply_switches(state: &AppState, text: &str) {
     let proxy_mode = config::ini_get(text, "pet", "proxy_mode").unwrap_or_else(|| "system".to_string());
     let proxy_url = config::ini_get(text, "pet", "proxy_url").unwrap_or_default();
     updater::set_proxy(proxy_mode, proxy_url);
+    // 暂存箱：监听开关 = 剪贴板提醒 或 暂存自动入箱（任一开就监听，worker 内再分项门控）
+    state
+        .stash_paused
+        .store(ini_bool(text, "stash_paused", false), Ordering::Relaxed);
+    state.stash_on.store(stash_on, Ordering::Relaxed);
+    state.stash_text_on.store(stash_text, Ordering::Relaxed);
+    state.stash_image_on.store(stash_image, Ordering::Relaxed);
+    state
+        .stash_text_max
+        .store(ini_u64(text, "stash_text_max", stash::TEXT_MAX_DEFAULT), Ordering::Relaxed);
+    state
+        .stash_image_max
+        .store(ini_u64(text, "stash_image_max", stash::IMAGE_MAX_DEFAULT), Ordering::Relaxed);
+    let stash_text_max = ini_u64(text, "stash_text_max", stash::TEXT_MAX_DEFAULT);
+    let stash_image_max = ini_u64(text, "stash_image_max", stash::IMAGE_MAX_DEFAULT);
+    if ini_bool(text, "stash_enabled", true) {
+        stash::apply_limits(state.cfg_path(), stash_text_max, stash_image_max);
+    }
     #[cfg(windows)]
     {
+        platform::set_stash_config(
+            stash_on,
+            stash_text,
+            stash_image,
+            stash_text_max,
+            stash_image_max,
+            state.cfg_path().clone(),
+        );
         platform::set_key_enabled(key);
-        platform::set_clip_enabled(clip);
+        platform::set_clip_enabled(clip || (stash_on && (stash_text || stash_image)));
         platform::set_pin_topmost(pin);
         if !follow {
             platform::clear_dock_targets();
@@ -681,6 +747,22 @@ fn ini_bool(text: &str, key: &str, default: bool) -> bool {
     config::ini_get(text, "pet", key)
         .map(|v| !matches!(v.trim(), "0" | "false" | "False" | "off"))
         .unwrap_or(default)
+}
+
+/// 上限类数值：用户自设不钳制，只防无效值（非数字/负数回默认），0 合法。
+fn ini_u64(text: &str, key: &str, default: u64) -> u64 {
+    config::ini_get(text, "pet", key)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as u64)
+        .unwrap_or(default)
+}
+
+fn stash_limits_from_ini(text: &str) -> (u64, u64) {
+    (
+        ini_u64(text, "stash_text_max", stash::TEXT_MAX_DEFAULT),
+        ini_u64(text, "stash_image_max", stash::IMAGE_MAX_DEFAULT),
+    )
 }
 
 #[tauri::command]
@@ -2675,6 +2757,116 @@ fn close_shot(app: AppHandle, state: State<AppState>) {
     }
 }
 
+
+// ---------- 截图钉图（图钉）：选区原位置置顶小窗，可拖动/滚轮缩放/双击或右键关闭 ----------
+// 建窗命令必须 async（同步命令主线程 build 死锁，stash1 教训）；不抢焦点；
+// 图片 PNG 只存进程内存 map，关窗（按钮/双击/右键/Alt+F4/销毁）即移除释放。
+#[tauri::command]
+async fn pin_shot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    let tauri::ipc::InvokeBody::Raw(rgba_ref) = request.body() else {
+        return Err("图片数据格式错误".to_string());
+    };
+    let hdr = |k: &str| {
+        request.headers().get(k)
+            .and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+    };
+    let w: u32 = hdr("x-w").trim().parse().unwrap_or(0);
+    let h: u32 = hdr("x-h").trim().parse().unwrap_or(0);
+    let x: i32 = hdr("x-x").trim().parse().unwrap_or(0);
+    let y: i32 = hdr("x-y").trim().parse().unwrap_or(0);
+    if w == 0 || h == 0 || rgba_ref.len() != (w as usize) * (h as usize) * 4 {
+        return Err("图片数据长度不符".to_string());
+    }
+    let rgba = rgba_ref.clone();
+    let png = tauri::async_runtime::spawn_blocking(move || stash::encode_png(w, h, &rgba))
+        .await.map_err(|e| e.to_string())??;
+    let seq = state.pin_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let label = format!("pin-{seq}");
+    if let Ok(mut map) = state.pin_images.lock() {
+        map.insert(label.clone(), (png, w, h, 1.0));
+    }
+    // 逻辑尺寸 = 物理像素 / 缩放（截图窗 scale_factor 与选区所在屏一致）
+    let scale = app.get_webview_window("shot")
+        .and_then(|win| win.scale_factor().ok())
+        .filter(|v| *v > 0.0).unwrap_or(1.0);
+    let built = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App("pin.html".into()))
+        .title("钉图")
+        .transparent(true)
+        .decorations(false)
+        .shadow(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .visible(false)
+        .inner_size(w as f64 / scale, h as f64 / scale)
+        .build();
+    let win = match built {
+        Ok(win) => win,
+        Err(e) => {
+            if let Ok(mut map) = state.pin_images.lock() { map.remove(&label); }
+            return Err(format!("钉图失败: {e}"));
+        }
+    };
+    #[cfg(windows)]
+    {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win.set_position(tauri::LogicalPosition::new(x as f64 / scale, y as f64 / scale));
+        let _ = win.set_size(tauri::LogicalSize::new(w as f64 / scale, h as f64 / scale));
+    }
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    Ok(true)
+}
+
+#[tauri::command]
+fn pin_take(window: WebviewWindow, state: State<AppState>) -> Option<String> {
+    state.pin_images.lock().ok()
+        .and_then(|map| map.get(window.label()).map(|(png, _, _, _)| {
+            format!("data:image/png;base64,{}", stash::b64_encode(png))
+        }))
+}
+
+#[tauri::command]
+fn pin_close(window: WebviewWindow, state: State<AppState>) {
+    if let Ok(mut map) = state.pin_images.lock() {
+        map.remove(window.label());
+    }
+    let _ = window.destroy();
+}
+
+#[tauri::command]
+fn pin_zoom(window: WebviewWindow, state: State<AppState>, dir: f64) {
+    let next = {
+        let Ok(mut map) = state.pin_images.lock() else { return };
+        let Some(entry) = map.get_mut(window.label()) else { return };
+        let factor = if dir > 0.0 { 1.1 } else { 1.0 / 1.1 };
+        entry.3 = (entry.3 * factor).clamp(0.2, 3.0);
+        (entry.1, entry.2, entry.3)
+    };
+    let (w, h, zoom) = next;
+    #[cfg(windows)]
+    let _ = window.set_size(tauri::PhysicalSize::new(
+        ((w as f64 * zoom).round() as u32).max(1),
+        ((h as f64 * zoom).round() as u32).max(1),
+    ));
+    #[cfg(not(windows))]
+    {
+        let scale = window.scale_factor().ok().filter(|v| *v > 0.0).unwrap_or(1.0);
+        let _ = window.set_size(tauri::LogicalSize::new(
+            w as f64 * zoom / scale, h as f64 * zoom / scale,
+        ));
+    }
+}
+
 fn serve_shot_protocol(
     state: &AppState,
     req: tauri::http::Request<Vec<u8>>,
@@ -2806,7 +2998,7 @@ fn open_path(path: String) -> Result<(), String> {
 /// 返回 { w: 32, h: 32, rgba: number[] }；非 Windows / 网址 / 路径不存在 / 提取失败返回 null，
 /// 前端走矢量兜底。提取可能碰磁盘/网络盘，放后台线程不堵主线程。
 #[tauri::command]
-async fn get_path_icon(path: String) -> Option<serde_json::Value> {
+async fn get_path_icon(app: AppHandle, path: String) -> Option<serde_json::Value> {
     let p = path.trim().to_string();
     if p.is_empty()
         || p.chars().count() > 8192
@@ -2820,12 +3012,27 @@ async fn get_path_icon(path: String) -> Option<serde_json::Value> {
     }
     #[cfg(windows)]
     {
-        let rgba = tauri::async_runtime::spawn_blocking(move || platform::path_icon_rgba(&p))
+        // 进程级缓存：fx 窗关后销毁、JS 缓存不存活；启动预取先暖这里，首开圆环即命中
+        if let Ok(cache) = app.state::<AppState>().path_icon_cache.lock() {
+            if let Some(rgba) = cache.get(&p) {
+                return Some(serde_json::json!({
+                    "w": platform::PATH_ICON_SIZE,
+                    "h": platform::PATH_ICON_SIZE,
+                    "rgba": rgba.clone()
+                }));
+            }
+        }
+        let p2 = p.clone();
+        let rgba = tauri::async_runtime::spawn_blocking(move || platform::path_icon_rgba(&p2))
             .await
             .ok()
             .flatten()?;
         if rgba.len() != (platform::PATH_ICON_SIZE * platform::PATH_ICON_SIZE * 4) as usize {
             return None;
+        }
+        if let Ok(mut cache) = app.state::<AppState>().path_icon_cache.lock() {
+            if cache.len() >= 64 { cache.clear(); }
+            cache.insert(p, rgba.clone());
         }
         Some(serde_json::json!({
             "w": platform::PATH_ICON_SIZE,
@@ -2835,7 +3042,7 @@ async fn get_path_icon(path: String) -> Option<serde_json::Value> {
     }
     #[cfg(not(windows))]
     {
-        let _ = p;
+        let _ = (app, p);
         None
     }
 }
@@ -3195,6 +3402,313 @@ async fn set_instances(app: AppHandle, n: u32) -> Result<u32, String> {
 #[tauri::command]
 fn register_shot_hotkey(app: AppHandle, state: State<AppState>, accel: String) -> bool {
     register_shortcut_slot(&app, &state.shot_hotkey, &accel, "shot-hotkey")
+}
+
+
+// ---------- 暂存箱（桌面三端共用命令；安卓无 Tauri，不走这里） ----------
+#[tauri::command]
+fn register_stash_hotkey(app: AppHandle, state: State<AppState>, accel: String) -> bool {
+    register_shortcut_slot(&app, &state.stash_hotkey, &accel, "stash-hotkey")
+}
+
+fn emit_stash_changed(app: &AppHandle, kind: &str) {
+    let payload = serde_json::json!({ "kind": kind });
+    for label in ["pet", "panel", "stash"] {
+        let _ = app.emit_to(label, "stash-changed", payload.clone());
+    }
+}
+
+#[tauri::command]
+fn stash_list(state: State<AppState>) -> serde_json::Value {
+    stash::list_json(state.cfg_path())
+}
+
+#[tauri::command]
+async fn stash_copy(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let cfg = state.cfg_path().clone();
+    tauri::async_runtime::spawn_blocking(move || stash::copy_item(&cfg, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn stash_delete(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
+    stash::delete_item(state.cfg_path(), &id)?;
+    emit_stash_changed(&app, "delete");
+    Ok(())
+}
+
+#[tauri::command]
+fn stash_pin(app: AppHandle, state: State<AppState>, id: String, pinned: bool) -> Result<(), String> {
+    stash::set_pinned(state.cfg_path(), &id, pinned)?;
+    emit_stash_changed(&app, "pin");
+    Ok(())
+}
+
+#[tauri::command]
+fn stash_clear(app: AppHandle, state: State<AppState>, keep_pinned: bool) -> Result<(), String> {
+    stash::clear(state.cfg_path(), keep_pinned)?;
+    emit_stash_changed(&app, "clear");
+    Ok(())
+}
+
+/// 截图/拖入等前端主动入箱（RGBA 原始字节 + 头）。source=shot 时受截图入箱开关门控，
+/// 暂停监听时自动入箱全部停（截图自动入箱也算自动）。
+#[tauri::command]
+async fn stash_add_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    let tauri::ipc::InvokeBody::Raw(rgba_ref) = request.body() else {
+        return Err("图片数据格式错误".to_string());
+    };
+    let hdr = |k: &str| {
+        request
+            .headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let w: u32 = hdr("x-w").trim().parse().unwrap_or(0);
+    let h: u32 = hdr("x-h").trim().parse().unwrap_or(0);
+    let source = hdr("x-source");
+    let text = config::read(state.cfg_path());
+    if !ini_bool(&text, "stash_enabled", true) || ini_bool(&text, "stash_paused", false) {
+        return Ok(false);
+    }
+    if source == "shot" && !ini_bool(&text, "stash_shot", true) {
+        return Ok(false);
+    }
+    let (tmax, imax) = stash_limits_from_ini(&text);
+    let cfg = state.cfg_path().clone();
+    let rgba = rgba_ref.clone();
+    let src = if source.is_empty() { "drop".to_string() } else { source };
+    let added = tauri::async_runtime::spawn_blocking(move || {
+        stash::add_image_rgba(&cfg, w, h, &rgba, &src, "", tmax, imax)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let is_new = matches!(added, stash::AddResult::New(_));
+    if is_new {
+        emit_stash_changed(&app, "image");
+    }
+    Ok(is_new)
+}
+
+#[tauri::command]
+async fn stash_add_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let text = config::read(state.cfg_path());
+    if !ini_bool(&text, "stash_enabled", true) {
+        return Ok(serde_json::json!({ "added": 0, "errors": ["暂存箱未开启"] }));
+    }
+    let (tmax, imax) = stash_limits_from_ini(&text);
+    let cfg = state.cfg_path().clone();
+    let (added, errors) = tauri::async_runtime::spawn_blocking(move || {
+        let mut added = 0;
+        let mut errors = Vec::new();
+        for p in &paths {
+            match stash::add_image_file(&cfg, Path::new(p), tmax, imax) {
+                Ok(stash::AddResult::New(_)) => added += 1,
+                Ok(stash::AddResult::Existing) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        (added, errors)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if added > 0 {
+        emit_stash_changed(&app, "image");
+    }
+    Ok(serde_json::json!({ "added": added, "errors": errors }))
+}
+
+/// 托盘/面板共用：暂停或恢复自动监听，写回 ini 并同步开关。
+fn stash_set_paused_impl(app: &AppHandle, paused: bool) {
+    let state = app.state::<AppState>();
+    let text = config::read(state.cfg_path());
+    let updated = config::ini_set(&text, "pet", "stash_paused", if paused { "1" } else { "0" });
+    let _ = config::write(state.cfg_path(), &updated);
+    apply_switches(&state, &updated);
+    let payload = serde_json::json!({ "paused": paused });
+    for label in ["pet", "panel", "stash"] {
+        let _ = app.emit_to(label, "stash-paused", payload.clone());
+    }
+}
+
+#[tauri::command]
+fn stash_set_paused(app: AppHandle, paused: bool) {
+    stash_set_paused_impl(&app, paused);
+}
+
+const STASH_DRAWER_W: f64 = 340.0;
+const STASH_DRAWER_H: f64 = 480.0;
+
+/// 抽屉贴桌宠侧边弹出：靠边翻侧、钳制工作区（与 shared/stash_logic.js 同口径，物理像素）。
+fn stash_drawer_pos(app: &AppHandle) -> (f64, f64, f64) {
+    let pet = app.get_webview_window("pet");
+    let primary = pet
+        .as_ref()
+        .and_then(|p| p.primary_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let mon = pet
+        .as_ref()
+        .and_then(|p| p.current_monitor().ok().flatten())
+        .or_else(|| primary.clone());
+    let (wx, wy, ww, wh, scale) = if let Some(ref m) = mon {
+        let mr = monitor_to_rect(m, primary.as_ref());
+        (mr.work_x, mr.work_y, mr.work_w, mr.work_h, mr.scale)
+    } else {
+        (0.0, 0.0, 1600.0, 900.0, 1.0)
+    };
+    // Windows 坐标为物理像素、macOS 为逻辑点（monitor_to_rect 已按平台归一），抽屉尺寸同口径
+    let unit = if cfg!(windows) { scale } else { 1.0 };
+    let dw = STASH_DRAWER_W * unit;
+    let dh = STASH_DRAWER_H * unit;
+    let gap = 6.0 * unit; // 紧贴可见像素外侧
+    let (px, py, pw, ph) = pet
+        .as_ref()
+        .and_then(|p| match (p.outer_position(), p.outer_size()) {
+            (Ok(pos), Ok(size)) => {
+                let div = if cfg!(windows) { 1.0 } else { scale };
+                Some((
+                    pos.x as f64 / div,
+                    pos.y as f64 / div,
+                    size.width as f64 / div,
+                    size.height as f64 / div,
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or((wx + ww - dw, wy + wh - dh, 0.0, 0.0));
+    // 优先贴当前动作可见像素盒（pet 上报锚点），无锚点才贴窗口矩形
+    let (px, py, pw, ph) = app
+        .state::<AppState>()
+        .stash_anchor
+        .lock()
+        .ok()
+        .and_then(|a| *a)
+        .filter(|a| a.2 > 0.0 && a.3 > 0.0 && a.0.is_finite() && a.1.is_finite())
+        .unwrap_or((px, py, pw, ph));
+    let right_x = px + pw + gap;
+    let left_x = px - gap - dw;
+    let x = if right_x + dw <= wx + ww {
+        right_x
+    } else if left_x >= wx {
+        left_x
+    } else {
+        right_x.clamp(wx, (wx + ww - dw).max(wx))
+    };
+    let cy = py + ph / 2.0;
+    let y = (cy - dh / 2.0).clamp(wy, (wy + wh - dh).max(wy));
+    (x, y, scale)
+}
+
+fn open_stash_drawer(app: &AppHandle) -> Result<(), String> {
+    let (x, y, _scale) = stash_drawer_pos(app);
+    let win = if let Some(w) = app.get_webview_window("stash") {
+        w
+    } else {
+        WebviewWindowBuilder::new(app, "stash", WebviewUrl::App("stash.html".into()))
+            .title("暂存箱")
+            .transparent(true)
+            .decorations(false)
+            .shadow(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .focused(true)
+            .visible(false)
+            .inner_size(STASH_DRAWER_W, STASH_DRAWER_H)
+            .build()
+            .map_err(|e| format!("打开暂存箱失败: {e}"))?
+    };
+    let state = app.state::<AppState>();
+    apply_rect_on_window(&win, Some(&state), x, y, STASH_DRAWER_W, STASH_DRAWER_H);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    apply_rect_on_window(&win, Some(&state), x, y, STASH_DRAWER_W, STASH_DRAWER_H);
+    let _ = win.set_focus();
+    let _ = app.emit_to("stash", "stash-open", serde_json::json!({}));
+    Ok(())
+}
+
+fn close_stash_drawer(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("stash") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+            let _ = app.emit_to("stash", "stash-closed", serde_json::json!({}));
+        }
+    }
+}
+
+// 抽屉窗创建必须 async：同步命令跑主线程，build() 派回主线程阻塞等待=死锁卡死
+// （stash1 右键开抽屉卡死根因，与 set_instances 同型）。锁防连开重复建窗。
+static STASH_DRAWER_LOCK: OnceLock<tauri::async_runtime::Mutex<()>> = OnceLock::new();
+#[derive(serde::Deserialize)]
+struct StashAnchor { x: f64, y: f64, w: f64, h: f64 }
+
+fn stash_store_anchor(app: &AppHandle, anchor: Option<StashAnchor>) {
+    if let Some(a) = anchor {
+        if a.w > 0.0 && a.h > 0.0 && a.x.is_finite() && a.y.is_finite() {
+            if let Ok(mut slot) = app.state::<AppState>().stash_anchor.lock() {
+                *slot = Some((a.x, a.y, a.w, a.h));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn stash_set_anchor(app: AppHandle, anchor: StashAnchor) {
+    stash_store_anchor(&app, Some(anchor));
+}
+
+#[tauri::command]
+fn stash_drawer_dragging(app: AppHandle, on: bool) {
+    let st = app.state::<AppState>();
+    st.stash_drawer_dragging.store(on, Ordering::SeqCst);
+    if !on {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        st.stash_drawer_drag_ended_ms.store(ms, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+async fn stash_open_drawer(app: AppHandle, anchor: Option<StashAnchor>) -> Result<(), String> {
+    stash_store_anchor(&app, anchor);
+    let _g = async_lock(&STASH_DRAWER_LOCK).lock().await;
+    open_stash_drawer(&app)
+}
+
+#[tauri::command]
+fn stash_close_drawer(app: AppHandle) {
+    close_stash_drawer(&app);
+}
+
+#[tauri::command]
+async fn stash_toggle_drawer(app: AppHandle, anchor: Option<StashAnchor>) -> Result<bool, String> {
+    stash_store_anchor(&app, anchor);
+    let _g = async_lock(&STASH_DRAWER_LOCK).lock().await;
+    let visible = app
+        .get_webview_window("stash")
+        .map(|w| w.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    if visible {
+        close_stash_drawer(&app);
+        Ok(false)
+    } else {
+        open_stash_drawer(&app)?;
+        Ok(true)
+    }
 }
 
 #[tauri::command]
@@ -3702,34 +4216,78 @@ fn spawn_clipboard(app: AppHandle) {
 
 #[cfg(not(windows))]
 fn spawn_clipboard(app: AppHandle) {
+    // macOS/Linux：无事件驱动监听，900ms 轮询（既有路线）。暂存与提醒同口径：
+    // 文字优先，文字为空才看图片；刚开启时当前内容只做基线不入箱。
     std::thread::spawn(move || {
         let mut cb = arboard::Clipboard::new().ok();
         let mut last = String::new();
+        let mut last_img_hash = String::new();
         let mut was_on = false;
         loop {
             std::thread::sleep(Duration::from_millis(900));
-            let on = app.state::<AppState>().clip_on.load(Ordering::Relaxed);
+            let st = app.state::<AppState>();
+            let on = st.clip_on.load(Ordering::Relaxed);
             if !on {
-                // 开关关着：不读剪贴板
                 was_on = false;
                 continue;
             }
             if cb.is_none() {
                 cb = arboard::Clipboard::new().ok();
             }
-            if let Some(ref mut c) = cb {
-                if let Ok(text) = c.get_text() {
-                    let text = text.trim().to_string();
-                    if !was_on {
-                        // 刚打开：当前内容只做基线，不当新复制上报
-                        last = text;
-                        was_on = true;
-                        continue;
+            let Some(ref mut c) = cb else { continue };
+            let text = c.get_text().map(|t| t.trim().to_string()).unwrap_or_default();
+            if !was_on {
+                last = text;
+                if let Ok(img) = c.get_image() {
+                    use sha2::Digest;
+                    let mut h = sha2::Sha256::new();
+                    h.update(&img.bytes);
+                    last_img_hash = hex::encode(h.finalize());
+                }
+                was_on = true;
+                continue;
+            }
+            let stash_on = st.stash_on.load(Ordering::Relaxed);
+            let tmax = st.stash_text_max.load(Ordering::Relaxed);
+            let imax = st.stash_image_max.load(Ordering::Relaxed);
+            if !text.is_empty() {
+                if text != last {
+                    last = text.clone();
+                    if stash_on && st.stash_text_on.load(Ordering::Relaxed) {
+                        if let Ok(stash::AddResult::New(_)) =
+                            stash::add_text(st.cfg_path(), &text, "clipboard", tmax, imax)
+                        {
+                            emit_stash_changed(&app, "text");
+                        }
                     }
-                    if !text.is_empty() && text != last && text.chars().count() <= 500 {
-                        last = text.clone();
+                    if text.chars().count() <= 500 {
                         if let Some(pet) = app.get_webview_window("pet") {
                             let _ = pet.emit("clip", serde_json::json!({ "text": text }));
+                        }
+                    }
+                }
+                continue;
+            }
+            // 文字为空才看图片（Word 等图文混排不误存图片）
+            if stash_on && st.stash_image_on.load(Ordering::Relaxed) {
+                if let Ok(img) = c.get_image() {
+                    use sha2::Digest;
+                    let mut h = sha2::Sha256::new();
+                    h.update(&img.bytes);
+                    let hash = hex::encode(h.finalize());
+                    if hash != last_img_hash {
+                        last_img_hash = hash;
+                        if let Ok(stash::AddResult::New(_)) = stash::add_image_rgba(
+                            st.cfg_path(),
+                            img.width as u32,
+                            img.height as u32,
+                            &img.bytes,
+                            "clipboard",
+                            "",
+                            tmax,
+                            imax,
+                        ) {
+                            emit_stash_changed(&app, "image");
                         }
                     }
                 }
@@ -4025,6 +4583,10 @@ pub fn run() {
             take_shot_data,
             release_shot_raw,
             close_shot,
+            pin_shot,
+            pin_take,
+            pin_close,
+            pin_zoom,
             open_path,
             pick_path,
             get_path_icon,
@@ -4037,6 +4599,20 @@ pub fn run() {
             inst_peers,
             set_instances,
             register_shot_hotkey,
+            register_stash_hotkey,
+            stash_list,
+            stash_copy,
+            stash_delete,
+            stash_pin,
+            stash_clear,
+            stash_add_image,
+            stash_add_files,
+            stash_set_paused,
+            stash_open_drawer,
+            stash_set_anchor,
+            stash_drawer_dragging,
+            stash_close_drawer,
+            stash_toggle_drawer,
             quit_app,
             debug_log
         ])
@@ -4062,6 +4638,13 @@ pub fn run() {
                 let shot_accel = config::ini_get(&text, "pet", "shot_key")
                     .unwrap_or_else(|| "Ctrl+Alt+S".to_string());
                 let _ = register_shot_hotkey(handle.clone(), state, shot_accel);
+            }
+            if ini_bool(&text, "stash_enabled", true) {
+                let stash_accel = config::ini_get(&text, "pet", "stash_key")
+                    .unwrap_or_else(|| "Alt+V".to_string());
+                if !stash_accel.trim().is_empty() {
+                    let _ = register_stash_hotkey(handle.clone(), handle.state::<AppState>(), stash_accel);
+                }
             }
             #[cfg(windows)]
             {
@@ -4122,9 +4705,29 @@ pub fn run() {
             {
                 let recall_item = MenuItem::with_id(app, "recall", "叫回大壮", true, None::<&str>)?;
                 let open_settings = MenuItem::with_id(app, "open-panel-home", "设置", true, None::<&str>)?;
+                let stash_item = MenuItem::with_id(app, "open-stash", "暂存箱", true, None::<&str>)?;
+                let stash_paused_init = handle.state::<AppState>().stash_paused.load(Ordering::Relaxed);
+                let stash_pause_item = CheckMenuItem::with_id(
+                    app,
+                    "stash-pause",
+                    "暂停暂存监听",
+                    true,
+                    stash_paused_init,
+                    None::<&str>,
+                )?;
                 let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
                 let separator = PredefinedMenuItem::separator(app)?;
-                let menu = Menu::with_items(app, &[&recall_item, &open_settings, &separator, &quit_item])?;
+                let menu = Menu::with_items(
+                    app,
+                    &[
+                        &recall_item,
+                        &open_settings,
+                        &stash_item,
+                        &stash_pause_item,
+                        &separator,
+                        &quit_item,
+                    ],
+                )?;
                 let mut tray_builder = TrayIconBuilder::with_id("main");
                 if let Some(icon) = app.default_window_icon().cloned() {
                     tray_builder = tray_builder.icon(icon);
@@ -4140,6 +4743,18 @@ pub fn run() {
                         }
                         "open-panel-home" => {
                             let _ = app.emit_to("pet", "tray-open-panel", serde_json::json!({}));
+                        }
+                        "open-stash" => {
+                            // 托盘事件在主线程，建窗必须派到异步任务防死锁
+                            let app2 = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _g = async_lock(&STASH_DRAWER_LOCK).lock().await;
+                                let _ = open_stash_drawer(&app2);
+                            });
+                        }
+                        "stash-pause" => {
+                            let cur = app.state::<AppState>().stash_paused.load(Ordering::Relaxed);
+                            stash_set_paused_impl(app, !cur);
                         }
                         "quit" => {
                             EXITING.store(true, Ordering::SeqCst);
@@ -4166,7 +4781,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "panel" {
+                if window.label() == "stash" {
+                    api.prevent_close();
+                    close_stash_drawer(&window.app_handle());
+                } else if window.label() == "panel" {
                     // Alt+F4 与失焦/关闭按钮统一走隐藏+恢复 Z 序，不直接销毁
                     api.prevent_close();
                     hide_panel_restore(&window.app_handle());
@@ -4233,6 +4851,22 @@ pub fn run() {
                         .emit("pet-hidden", serde_json::json!({ "label": window.label() }));
                 }
             }
+            if let tauri::WindowEvent::Focused(false) = event {
+                if window.label() == "stash" {
+                    // 标题栏原生拖拽会短暂失焦：拖动中/刚拖完 500ms 内不关
+                    let st = window.app_handle().state::<AppState>();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let ended = st.stash_drawer_drag_ended_ms.load(Ordering::SeqCst);
+                    if !st.stash_drawer_dragging.load(Ordering::SeqCst)
+                        && now_ms.saturating_sub(ended) >= 500
+                    {
+                        close_stash_drawer(&window.app_handle());
+                    }
+                }
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 if window.label() == "calibrator" {
                     let st = window.app_handle().state::<AppState>();
@@ -4245,6 +4879,11 @@ pub fn run() {
                     platform::set_fx_hwnd(0);
                 } else if window.label() == "shot" {
                     platform::set_shot_hwnd(0);
+                } else if window.label().starts_with("pin-") {
+                    // 钉图窗销毁（Alt+F4 等）释放图片内存
+                    if let Ok(mut map) = window.app_handle().state::<AppState>().pin_images.lock() {
+                        map.remove(window.label());
+                    }
                 }
             }
             if let tauri::WindowEvent::Moved(pos) = event {

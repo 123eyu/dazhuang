@@ -634,6 +634,8 @@ const SW_SHOWNOACTIVATE: i32 = 4;
 const SW_RESTORE: i32 = 9;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
 const GW_HWNDNEXT: u32 = 2;
 const GW_HWNDPREV: u32 = 3;
 const GW_OWNER: u32 = 4;
@@ -704,6 +706,33 @@ static Z_LAST_RAISE: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, 
 /// 键盘/剪贴板采集开关下沉到 Rust：关掉或桌宠隐藏时钩子真正卸载，不拦截/不上报
 static KEY_ENABLED: AtomicBool = AtomicBool::new(true);
 static CLIP_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 暂存箱自动入箱配置（apply_switches 下沉）：worker 按分项门控，存储走 crate::stash
+static STASH_ON: AtomicBool = AtomicBool::new(true);
+static STASH_TEXT_ON: AtomicBool = AtomicBool::new(true);
+static STASH_IMAGE_ON: AtomicBool = AtomicBool::new(true);
+static STASH_TEXT_MAX: AtomicU64 = AtomicU64::new(crate::stash::TEXT_MAX_DEFAULT);
+static STASH_IMAGE_MAX: AtomicU64 = AtomicU64::new(crate::stash::IMAGE_MAX_DEFAULT);
+static STASH_CFG_PATH: OnceLock<std::sync::Mutex<PathBuf>> = OnceLock::new();
+
+pub fn set_stash_config(on: bool, text: bool, image: bool, text_max: u64, image_max: u64, cfg_path: PathBuf) {
+    STASH_ON.store(on, Ordering::SeqCst);
+    STASH_TEXT_ON.store(text, Ordering::SeqCst);
+    STASH_IMAGE_ON.store(image, Ordering::SeqCst);
+    STASH_TEXT_MAX.store(text_max, Ordering::SeqCst);
+    STASH_IMAGE_MAX.store(image_max, Ordering::SeqCst);
+    let slot = STASH_CFG_PATH.get_or_init(|| std::sync::Mutex::new(PathBuf::new()));
+    if let Ok(mut g) = slot.lock() {
+        *g = cfg_path;
+    }
+}
+
+fn stash_cfg_path() -> Option<PathBuf> {
+    STASH_CFG_PATH
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .filter(|p| !p.as_os_str().is_empty())
+}
 static MOD_SHIFT: AtomicBool = AtomicBool::new(false);
 static MOD_CTRL: AtomicBool = AtomicBool::new(false);
 static MOD_ALT: AtomicBool = AtomicBool::new(false);
@@ -2149,11 +2178,24 @@ fn spreadsheet_clip_formats() -> &'static [u32] {
     })
 }
 
+/// 密码管理器等标记的敏感内容：带 ExcludeClipboardContentFromMonitorProcessing
+/// 格式的内容不读、不入箱。
+fn sensitive_clip_formats() -> &'static [u32] {
+    static FMTS: OnceLock<Vec<u32>> = OnceLock::new();
+    FMTS.get_or_init(|| {
+        ["ExcludeClipboardContentFromMonitorProcessing"]
+            .iter()
+            .filter_map(|name| {
+                let w = wide(name);
+                let id = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
+                if id != 0 { Some(id) } else { None }
+            })
+            .collect()
+    })
+}
+
 fn should_skip_clipboard_read() -> bool {
     unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-            return true;
-        }
         if IsClipboardFormatAvailable(CF_HDROP) != 0 {
             return true;
         }
@@ -2162,8 +2204,16 @@ fn should_skip_clipboard_read() -> bool {
                 return true;
             }
         }
+        for &fmt in sensitive_clip_formats() {
+            if IsClipboardFormatAvailable(fmt) != 0 {
+                return true;
+            }
+        }
+        // 文字或图片任一存在才读（图片复制无 CF_UNICODETEXT，不能在这里挡掉）
+        IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
+            && IsClipboardFormatAvailable(CF_DIB) == 0
+            && IsClipboardFormatAvailable(CF_DIBV5) == 0
     }
-    false
 }
 
 struct ClipState {
@@ -2300,12 +2350,66 @@ pub fn start_clipboard_listener(app: AppHandle) {
                         cb = arboard::Clipboard::new().ok();
                     }
                     if let Some(c) = cb.as_mut() {
-                        if let Ok(text) = c.get_text() {
-                            let text = text.trim().to_string();
-                            if !text.is_empty() && text != last && text.chars().count() <= 500 {
+                        let text = c.get_text().map(|t| t.trim().to_string()).unwrap_or_default();
+                        if !text.is_empty() {
+                            if text != last {
                                 last = text.clone();
-                                if let Some(pet) = app.get_webview_window("pet") {
-                                    let _ = pet.emit("clip", serde_json::json!({ "text": text }));
+                                // 暂存入箱（哈希去重：自己复制回只更新时间，不重复/不提示）
+                                if STASH_ON.load(Ordering::SeqCst)
+                                    && STASH_TEXT_ON.load(Ordering::SeqCst)
+                                {
+                                    if let Some(cfg) = stash_cfg_path() {
+                                        if let Ok(crate::stash::AddResult::New(_)) =
+                                            crate::stash::add_text(
+                                                &cfg,
+                                                &text,
+                                                "clipboard",
+                                                STASH_TEXT_MAX.load(Ordering::SeqCst),
+                                                STASH_IMAGE_MAX.load(Ordering::SeqCst),
+                                            )
+                                        {
+                                            for label in ["pet", "panel", "stash"] {
+                                                let _ = app.emit_to(
+                                                    label,
+                                                    "stash-changed",
+                                                    serde_json::json!({ "kind": "text" }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if text.chars().count() <= 500 {
+                                    if let Some(pet) = app.get_webview_window("pet") {
+                                        let _ = pet.emit("clip", serde_json::json!({ "text": text }));
+                                    }
+                                }
+                            }
+                        } else if STASH_ON.load(Ordering::SeqCst)
+                            && STASH_IMAGE_ON.load(Ordering::SeqCst)
+                        {
+                            // 文字为空才看图片（Word 等图文混排不误存图片）
+                            if let Ok(img) = c.get_image() {
+                                if let Some(cfg) = stash_cfg_path() {
+                                    if let Ok(crate::stash::AddResult::New(_)) =
+                                        crate::stash::add_image_rgba(
+                                            &cfg,
+                                            img.width as u32,
+                                            img.height as u32,
+                                            &img.bytes,
+                                            "clipboard",
+                                            "",
+                                            STASH_TEXT_MAX.load(Ordering::SeqCst),
+                                            STASH_IMAGE_MAX.load(Ordering::SeqCst),
+                                        )
+                                    {
+                                        for label in ["pet", "panel", "stash"] {
+                                            let _ = app.emit_to(
+                                                label,
+                                                "stash-changed",
+                                                serde_json::json!({ "kind": "image" }),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

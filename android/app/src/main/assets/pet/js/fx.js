@@ -60,7 +60,11 @@ function ensurePathIcon(it) {
       entry.state = 'failed';
       entry.failedAt = Date.now();
     }
-    if (scenes.ring) scheduleFrame();
+    if (scenes.ring) {
+      scheduleFrame();
+      // fx 窗刚显示时 rAF 可能被节流，图标到达后兜底直绘一帧（重复绘无害）
+      setTimeout(() => { if (scenes.ring) frame(); }, 60);
+    }
   };
   // 超时只决定本轮先画矢量兜底；迟到的真图标仍入缓存并触发重绘
   const timeout = new Promise(res => setTimeout(() => res('__timeout__'), 2000));
@@ -152,6 +156,33 @@ function drawVectorIcon(kind, cx, cy, size, u) {
       ctx.stroke();
     }
     ctx.restore();
+  } else if (kind === 'box') {
+    // 暂存箱：盒体 + 盒盖线 + 把手
+    ctx.beginPath();
+    ctx.moveTo(x + s * 0.08, y + s * 0.34);
+    ctx.lineTo(x + s * 0.92, y + s * 0.34);
+    ctx.lineTo(x + s * 0.86, y + s * 0.92);
+    ctx.quadraticCurveTo(x + s * 0.85, y + s * 0.98, x + s * 0.78, y + s * 0.98);
+    ctx.lineTo(x + s * 0.22, y + s * 0.98);
+    ctx.quadraticCurveTo(x + s * 0.15, y + s * 0.98, x + s * 0.14, y + s * 0.92);
+    ctx.closePath();
+    ctx.fillStyle = '#38bdf8';
+    ctx.fill();
+    ctx.lineWidth = 1.6 * u;
+    ctx.strokeStyle = '#0369a1';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x + s * 0.04, y + s * 0.34);
+    ctx.lineTo(x + s * 0.96, y + s * 0.34);
+    ctx.lineWidth = s * 0.10;
+    ctx.strokeStyle = '#0369a1';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.16, y + s * 0.58);
+    ctx.lineTo(cx + s * 0.16, y + s * 0.58);
+    ctx.lineWidth = s * 0.09;
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.stroke();
   } else if (kind === 'plus') {
     ctx.strokeStyle = '#7dd3fc';
     ctx.lineWidth = s * 0.20;

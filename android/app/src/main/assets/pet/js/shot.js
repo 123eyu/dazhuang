@@ -714,6 +714,14 @@ updateSizePreview(false);
 document.getElementById('undo').addEventListener('click', performUndo);
 document.getElementById('cancel').addEventListener('click', () => bridge.closeShot());
 
+// 截图完成自动入暂存箱（Rust 侧按 stash_shot/暂停开关门控；与复制入箱哈希去重，只存一条）
+async function stashShot(out) {
+  try {
+    const d = out.getContext('2d').getImageData(0, 0, out.width, out.height);
+    await bridge.stashAddImage(out.width, out.height, new Uint8Array(d.data.buffer), 'shot');
+  } catch (_) { /* 入箱失败不影响截图本身 */ }
+}
+
 document.getElementById('save').addEventListener('click', async () => {
   if (!base || ioBusy) return;
   ioBusy = true;
@@ -725,6 +733,7 @@ document.getElementById('save').addEventListener('click', async () => {
     const path = await bridge.saveShotFile(bytes);
     logShot('saved ' + (path || 'null') + ' bytes=' + bytes.length);
     if (path) {
+      stashShot(out);
       toast('已保存：' + path);
       clearTimeout(closeTimer);
       closeTimer = setTimeout(() => bridge.closeShot(), 900);
@@ -746,6 +755,7 @@ document.getElementById('copy').addEventListener('click', async () => {
     const d = out.getContext('2d').getImageData(0, 0, out.width, out.height);
     const res = await bridge.copyImage(out.width, out.height, new Uint8Array(d.data.buffer));
     if (res && res.ok) {
+      stashShot(out);
       toast('已复制到剪贴板');
       clearTimeout(closeTimer);
       closeTimer = setTimeout(() => bridge.closeShot(), 650);
@@ -755,6 +765,33 @@ document.getElementById('copy').addEventListener('click', async () => {
   } catch (e) {
     logShot('copy error ' + e);
     toast('复制失败：' + e, true);
+  } finally {
+    ioBusy = false;
+  }
+});
+
+
+document.getElementById('pin').addEventListener('click', async () => {
+  if (!base || ioBusy) return;
+  ioBusy = true;
+  try {
+    const out = compose();
+    const r = normSel() || { x0: 0, y0: 0, x1: shot.w, y1: shot.h };
+    const d = out.getContext('2d').getImageData(0, 0, out.width, out.height);
+    // 钉在选区原位置（物理像素屏幕坐标）；钉图窗异步创建不抢焦点
+    const ok = await bridge.pinShot(out.width, out.height,
+      new Uint8Array(d.data.buffer), shot.x + Math.round(r.x0), shot.y + Math.round(r.y0));
+    if (ok) {
+      stashShot(out); // 入暂存一条（哈希去重，不重复计数）
+      toast('已钉在屏幕上，拖动可挪，双击关闭');
+      clearTimeout(closeTimer);
+      closeTimer = setTimeout(() => bridge.closeShot(), 500);
+    } else {
+      toast('钉图失败', true);
+    }
+  } catch (e) {
+    logShot('pin error ' + e);
+    toast('钉图失败：' + e, true);
   } finally {
     ioBusy = false;
   }
@@ -771,6 +808,9 @@ window.addEventListener('keydown', ev => {
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
     ev.preventDefault();
     performUndo();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'p') {
+    ev.preventDefault();
+    document.getElementById('pin').click();
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
     ev.preventDefault();
     document.getElementById('copy').click();

@@ -1,5 +1,6 @@
 // 配置与动作定义：与旧版 pet.ini 完全兼容（单文件、可迁移）
 import { normalizeInteractConfig, defaultInteractConfig } from './shared/interact_logic.js';
+import { normalizeStashMax, resolveRightAction, resolveMiddleAction, STASH_TEXT_MAX_DEFAULT, STASH_IMAGE_MAX_DEFAULT } from './shared/stash_logic.js';
 // 统一动作画布与“着地/屁股”定位基准（所有动作切换、拖拽放手均以 (anchorX, anchorY) 落坐对齐）
 export const POSE_CANVAS = { W: 600, H: 712, anchorX: 284, anchorY: 496 };
 // 被拎起（struggle）时捏起尖端/抓点在原图中的精确坐标，拖拽时锁定跟随鼠标
@@ -458,6 +459,12 @@ export const DEFAULTS = {
     loop: DEFAULT_LOOP.slice(),
     action_order: ACTIONS.map(a => a[0]),
     hide_key: 'Ctrl+Alt+H', clip: 1, music: 1, remember: 1, right_click: 1,
+    // 桌面右键动作三选一 panel/stash/off（与安卓长按面板 right_click 拆开，老配置迁移）
+    right_action: 'panel',
+    // 暂存箱：自动监听复制文字/图片、截图入箱；上限用户自设不钳制，默认文字 20 条/图片 10 张
+    stash_enabled: 1, stash_text: 1, stash_image: 1, stash_shot: 1, stash_paused: 0,
+    stash_text_max: STASH_TEXT_MAX_DEFAULT, stash_image_max: STASH_IMAGE_MAX_DEFAULT,
+    stash_key: 'Alt+V', stash_middle: 1, middle_action: 'stash', stash_ring: 0,
     music_peak: 0.003, skin: DEFAULT_SKIN, sock_black: 1,
     action: 'glance', backlight: 30,
     autostart: 1, beta_update: 0,
@@ -498,8 +505,9 @@ export const DEFAULTS = {
 
 const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
-  'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay']);
-const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold',
+  'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay',
+  'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring']);
+const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'stash_text_max', 'stash_image_max',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
 
@@ -719,6 +727,13 @@ export function loadConfig(text, availableKeys) {
   cfg.pet.switch_max = Number.isFinite(swMaxRaw) ? Math.max(cfg.pet.switch_min, Math.min(180, swMaxRaw)) : Math.max(cfg.pet.switch_min, 20);
   cfg.pet.frame_speed = Number.isFinite(fSpdRaw) ? Math.max(0.2, Math.min(4.0, fSpdRaw)) : 1.0;
   cfg.pet.typing_hold = normalizeTypingHold(pet.typing_hold);
+  // 暂存箱上限只防无效值不钳制；右键动作老配置由 right_click 迁移（安卓长按仍读 right_click）
+  cfg.pet.stash_text_max = normalizeStashMax(pet.stash_text_max, STASH_TEXT_MAX_DEFAULT);
+  cfg.pet.stash_image_max = normalizeStashMax(pet.stash_image_max, STASH_IMAGE_MAX_DEFAULT);
+  cfg.pet.right_action = resolveRightAction({ right_action: pet.right_action, right_click: cfg.pet.right_click });
+  cfg.pet.middle_action = resolveMiddleAction({ middle_action: pet.middle_action, stash_middle: cfg.pet.stash_middle });
+  cfg.pet.stash_middle = cfg.pet.middle_action === 'off' ? 0 : 1;
+  cfg.pet.stash_key = pet.stash_key === undefined || pet.stash_key === null ? 'Alt+V' : String(pet.stash_key);
   cfg.pet.sign_phrases = (typeof pet.sign_phrases === 'string' && pet.sign_phrases.length > 0)
     ? decodeIniText(pet.sign_phrases).split(/\r?\n/).map(s => s.trim()).filter(Boolean)
     : [];
@@ -1000,6 +1015,18 @@ export function serializeConfig(cfg) {
   push('music', p.music ? '1' : '0');
   push('remember', p.remember ? '1' : '0');
   push('right_click', p.right_click ? '1' : '0');
+  push('right_action', resolveRightAction(p));
+  push('stash_enabled', p.stash_enabled !== 0 ? '1' : '0');
+  push('stash_text', p.stash_text !== 0 ? '1' : '0');
+  push('stash_image', p.stash_image !== 0 ? '1' : '0');
+  push('stash_shot', p.stash_shot !== 0 ? '1' : '0');
+  push('stash_paused', p.stash_paused ? '1' : '0');
+  push('stash_text_max', normalizeStashMax(p.stash_text_max, STASH_TEXT_MAX_DEFAULT));
+  push('stash_image_max', normalizeStashMax(p.stash_image_max, STASH_IMAGE_MAX_DEFAULT));
+  push('stash_key', p.stash_key === undefined || p.stash_key === null ? 'Alt+V' : p.stash_key);
+  push('middle_action', resolveMiddleAction(p));
+  push('stash_middle', resolveMiddleAction(p) === 'off' ? '0' : '1');
+  push('stash_ring', p.stash_ring ? '1' : '0');
   push('key_log', p.key_log ? '1' : '0');
   push('typing_hold', String(normalizeTypingHold(p.typing_hold)));
   push('pin_topmost', p.pin_topmost ? '1' : '0');
