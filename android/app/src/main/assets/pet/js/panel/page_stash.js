@@ -5,12 +5,14 @@ import {
   PS, esc, toast, scheduleSave, save, bindSwitches, switchHtml,
   cancelHotkeyCapture, normalizeHotkey, openModalDialog,
 } from './store.js';
-import { filterStashItems, stashTimeLabel, normalizeStashMax } from '../shared/stash_logic.js';
+import { filterStashItems, stashTimeLabel, normalizeStashMax, applyStashSelect, selectAllStash, stashDragPayload } from '../shared/stash_logic.js';
 
 let stashItems = [];
 let stashTab = 'all';
 let stashQuery = '';
 let stashDir = '';
+let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选拖出（stash9）
+let dragOutSuppressClick = false;
 
 function itemsHtml() {
   const list = filterStashItems(stashItems, stashTab, stashQuery);
@@ -18,8 +20,8 @@ function itemsHtml() {
     return `<div style="padding:28px 12px;text-align:center;color:rgb(var(--ink-2));font-size:13px;line-height:1.7">
       ${stashItems.length ? '没有符合筛选的条目' : '暂存箱是空的<br>复制文字或图片会自动存进来，也可以把图片文件拖到大壮身上'}</div>`;
   }
-  return list.map(it => `
-    <div class="row" style="align-items:flex-start">
+  return list.map((it, i) => `
+    <div class="row stash-row" data-row-id="${esc(it.id)}" data-row-i="${i}" style="align-items:flex-start;cursor:pointer;border-radius:10px;${picked.selected.includes(it.id) ? 'background:rgba(var(--brand),0.14);box-shadow:inset 0 0 0 2px rgba(var(--brand),0.5)' : ''}">
       ${it.kind === 'image'
         ? `<img src="${it.thumb || ''}" alt="" style="width:52px;height:52px;object-fit:cover;border-radius:9px;flex:none;border:1px solid rgb(var(--line))">`
         : ''}
@@ -42,6 +44,17 @@ export function renderStash() {
       const p = PS.cfg.pet;
       const on = p.stash_enabled !== 0;
       return `
+      <div class="section setting-group">
+        <div class="section-title">截图</div>
+        <div class="row"><div class="grow"><div class="label">启用截图功能</div>
+          <div class="desc">默认关闭；开启后可使用截图快捷键与「立即截图」，截图完成自动入暂存箱（受下方「截图自动入箱」开关控制）；工具栏「图钉」可把选区钉在屏幕上置顶拖动</div></div>${switchHtml(!!p.shot_enabled, 'shot_enabled')}</div>
+        <div class="row" id="shot-key-row" style="opacity:${p.shot_enabled ? 1 : 0.52}"><div class="grow"><div class="label">截图快捷键</div>
+          <div class="desc">框选、标注、文字、马赛克、图钉钉图与自定义保存路径</div></div>
+          <input class="input" id="shotkey" readonly value="${esc(p.shot_key || 'Ctrl+Alt+S')}" style="width:126px" aria-label="截图快捷键">
+          <button class="btn" id="shotkey-cap" ${p.shot_enabled ? '' : 'disabled'}>修改</button>
+          <button class="btn primary" id="shot-now" ${p.shot_enabled ? '' : 'disabled'}>立即截图</button>
+        </div>
+      </div>
       <div class="section setting-group">
         <div class="section-title">暂存箱</div>
         <div class="row"><div class="grow"><div class="label">启用暂存箱</div>
@@ -74,17 +87,6 @@ export function renderStash() {
         </div>
       </div>
       <div class="section setting-group">
-        <div class="section-title">截图</div>
-        <div class="row"><div class="grow"><div class="label">启用截图功能</div>
-          <div class="desc">默认关闭；开启后可使用截图快捷键与「立即截图」，截图完成自动入暂存箱（受上方「截图自动入箱」开关控制）；工具栏「图钉」可把选区钉在屏幕上置顶拖动</div></div>${switchHtml(!!p.shot_enabled, 'shot_enabled')}</div>
-        <div class="row" id="shot-key-row" style="opacity:${p.shot_enabled ? 1 : 0.52}"><div class="grow"><div class="label">截图快捷键</div>
-          <div class="desc">框选、标注、文字、马赛克、图钉钉图与自定义保存路径</div></div>
-          <input class="input" id="shotkey" readonly value="${esc(p.shot_key || 'Ctrl+Alt+S')}" style="width:126px" aria-label="截图快捷键">
-          <button class="btn" id="shotkey-cap" ${p.shot_enabled ? '' : 'disabled'}>修改</button>
-          <button class="btn primary" id="shot-now" ${p.shot_enabled ? '' : 'disabled'}>立即截图</button>
-        </div>
-      </div>
-      <div class="section setting-group">
         <div class="section-title">已暂存 <span id="stash-count" style="font-weight:400;color:rgb(var(--ink-2))"></span></div>
         <div class="row" style="gap:8px">
           <div class="tabs" style="display:flex;gap:6px">
@@ -101,10 +103,25 @@ export function renderStash() {
         </div>
       </div>
       <div class="section setting-group">
+        <div class="section-title">密码本（独立加密区）</div>
+        <div id="vault-box"><div style="padding:14px;text-align:center;color:rgb(var(--ink-2));font-size:13px">加载中…</div></div>
+        <div class="row"><div class="grow"><div class="label">自动锁定（分钟）</div>
+          <div class="desc">解锁后无操作超时自动锁；0 = 不自动锁，上限自设不钳制</div></div>
+          <input class="input num-inline" type="number" id="vault-lock-mins" min="0" step="1" value="${Number.isFinite(Number(p.vault_lock_mins)) && Number(p.vault_lock_mins) >= 0 ? Number(p.vault_lock_mins) : 5}" aria-label="密码本自动锁定分钟"></div>
+        <div class="row"><div class="grow"><div class="label">复制后清剪贴板（秒）</div>
+          <div class="desc">复制账号/密码后到时自动清空剪贴板（仅当内容未被新复制覆盖）；0 = 不清。密码复制不会回流暂存箱</div></div>
+          <input class="input num-inline" type="number" id="vault-clip-secs" min="0" step="1" value="${Number.isFinite(Number(p.vault_clip_secs)) && Number(p.vault_clip_secs) >= 0 ? Number(p.vault_clip_secs) : 20}" aria-label="复制后清剪贴板秒数"></div>
+        <div style="font-size:12.5px;line-height:1.7;color:rgb(var(--ink-2))">
+          密码本单独加密存 vault.dat（主密码派生密钥），不进明文暂存箱、不进 pet.ini。
+          <b>忘记主密码无法找回</b>，没有后门——请务必记住，并导出加密备份妥善保存。
+        </div>
+      </div>
+      <div class="section setting-group">
         <div class="section-title">玩法说明</div>
         <div style="font-size:13px;line-height:1.8;color:rgb(var(--ink-2))">
           复制文字/图片自动入箱（同内容只更新时间，不重复存）；截图完成自动入箱；
-          把 png/jpg/bmp 图片文件拖到大壮身上松手也能存。<br>
+          把 png/jpg/bmp/gif 图片文件拖到大壮身上松手也能存（gif 取首帧）。<br>
+          Ctrl 点选、Shift 连选、Ctrl+A 全选当前筛选，选中后拖出窗口可发到豆包/聊天对话框/文件夹（图片按文件、文字拼成 txt 一起拖）；单条不用选直接拖也行，拖出不删除条目。<br>
           打开抽屉：快捷键、中键点大壮、右键（在设置页把右键动作改成「打开暂存抽屉」）、
           圆环「暂存」扇区（需开启）、托盘菜单「暂存箱」。<br>
           点条目复制回剪贴板；文字条目可直接加提醒；置顶条目不被上限淘汰。
@@ -124,10 +141,44 @@ export function renderStash() {
         if (cnt) {
           const t = stashItems.filter(i => i.kind === 'text').length;
           const im = stashItems.filter(i => i.kind === 'image').length;
-          cnt.textContent = `文字 ${t} · 图片 ${im}`;
+          cnt.textContent = `文字 ${t} · 图片 ${im}` + (picked.selected.length ? ` · 已选 ${picked.selected.length}（拖出窗口即可发送，Esc 清选）` : '');
         }
         const dirEl = scope.querySelector('#stash-dir');
         if (dirEl && stashDir) dirEl.textContent = `存储位置：${stashDir}`;
+        box.querySelectorAll('[data-row-id]').forEach(row => {
+          row.addEventListener('mousedown', e => {
+            if (e.button !== 0 || e.target.closest('[data-op]')) return;
+            const startX = e.clientX, startY = e.clientY;
+            const dragId = row.dataset.rowId;
+            let started = false;
+            const onMove = async ev => {
+              if (started || Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+              started = true;
+              dragOutSuppressClick = true;
+              const payload = stashDragPayload(filterStashItems(stashItems, stashTab, stashQuery), picked.selected, dragId);
+              try {
+                const dropped = await bridge.stashDragOut(payload.ids);
+                if (dropped) toast(`已拖出 ${payload.ids.length} 条`);
+              } catch (err) { toast(String(err)); }
+              setTimeout(() => { dragOutSuppressClick = false; }, 300);
+            };
+            const onUp = () => {
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', onUp);
+            };
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', onUp);
+          });
+          row.addEventListener('click', e => {
+            if (dragOutSuppressClick || e.target.closest('[data-op]')) return;
+            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+              const ids = filterStashItems(stashItems, stashTab, stashQuery).map(x => x.id);
+              picked = applyStashSelect(picked, ids, Number(row.dataset.rowI) || 0,
+                { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
+              refreshList();
+            }
+          });
+        });
         box.querySelectorAll('[data-op]').forEach(btn => {
           btn.addEventListener('click', async () => {
             const it = stashItems.find(x => x.id === btn.dataset.id);
@@ -143,8 +194,23 @@ export function renderStash() {
           });
         });
       };
+      if (!scope.dataset.stashKeys) {
+        scope.dataset.stashKeys = '1';
+        scope.addEventListener('keydown', e => {
+          if (PS.page !== 'stash' || e.target.closest('input,textarea')) return;
+          if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+            e.preventDefault();
+            picked = selectAllStash(filterStashItems(stashItems, stashTab, stashQuery).map(x => x.id));
+            refreshList();
+          } else if (e.key === 'Escape' && picked.selected.length) {
+            picked = { selected: [], anchor: null };
+            refreshList();
+          }
+        });
+      }
       PS._stashRefresh = refreshList;
       refreshList();
+      bindVault(scope);
 
       bindSwitches(scope, (tag, val) => {
         PS.cfg.pet[tag] = val ? 1 : 0;
@@ -184,6 +250,7 @@ export function renderStash() {
       scope.querySelectorAll('[data-stab]').forEach(btn => {
         btn.addEventListener('click', () => {
           stashTab = btn.dataset.stab;
+          picked = { selected: [], anchor: null };
           scope.querySelectorAll('[data-stab]').forEach(b => {
             b.className = 'btn ' + (b.dataset.stab === stashTab ? 'primary' : 'ghost');
           });
@@ -194,6 +261,7 @@ export function renderStash() {
       const search = scope.querySelector('#stash-search');
       if (search) search.addEventListener('input', () => {
         stashQuery = search.value;
+        picked = { selected: [], anchor: null };
         const box = scope.querySelector('#stash-items');
         if (box) box.innerHTML = itemsHtml();
         // 搜索重绘后按钮事件需重绑：走 refreshList 统一绑定（数据不变）
@@ -314,4 +382,157 @@ export function renderStash() {
       });
     },
   };
+}
+
+// ---------- 密码本区 ----------
+async function bindVault(scope) {
+  const box = scope.querySelector('#vault-box');
+  if (!box) return;
+  const bindNum = (id, key, dflt) => {
+    const el = scope.querySelector(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+      const n = Number(el.value);
+      PS.cfg.pet[key] = (Number.isFinite(n) && n >= 0) ? n : dflt;
+      el.value = PS.cfg.pet[key];
+      scheduleSave();
+    });
+  };
+  bindNum('#vault-lock-mins', 'vault_lock_mins', 5);
+  bindNum('#vault-clip-secs', 'vault_clip_secs', 20);
+
+  const pwDialog = (title, fields, okText, onOk) => {
+    openModalDialog({
+      title,
+      bodyHtml: fields.map(f => `<label style="display:block;margin-bottom:10px;font-size:13px">${f.label}
+        <input class="input" id="vd-${f.id}" type="${f.type || 'text'}" value="${esc(f.value || '')}" style="width:100%;margin-top:4px" autocomplete="off"></label>`).join('')
+        + '<div id="vd-err" style="color:#c0392b;font-size:12.5px;min-height:16px"></div>',
+      footHtml: '<button type="button" class="btn ghost" id="vd-cancel">取消</button>'
+        + `<button type="button" class="btn primary" id="vd-ok">${okText}</button>`,
+      onMount(dlg) {
+        dlg.querySelector('#vd-cancel').addEventListener('click', () => dlg.close('cancel'));
+        dlg.querySelector('#vd-ok').addEventListener('click', async () => {
+          const vals = {};
+          fields.forEach(f => { vals[f.id] = dlg.querySelector('#vd-' + f.id).value; });
+          const err = await onOk(vals);
+          if (err) { dlg.querySelector('#vd-err').textContent = err; return; }
+          dlg.close('ok');
+          renderVault();
+        });
+      },
+    });
+  };
+
+  async function renderVault() {
+    if (!scope.querySelector('#vault-box')) return;
+    const st = await bridge.vaultStatus();
+    if (!st.exists) {
+      box.innerHTML = `<div class="row"><div class="grow"><div class="label">还没有密码本</div>
+        <div class="desc">首次使用先设置主密码（至少 6 位）。忘主密码无法找回。</div></div>
+        <button class="btn primary" id="vault-setup">设置主密码</button></div>`;
+      box.querySelector('#vault-setup').addEventListener('click', () => {
+        pwDialog('设置主密码', [
+          { id: 'pw', label: '主密码（至少 6 位，忘记无法找回）', type: 'password' },
+          { id: 'pw2', label: '再输一次', type: 'password' },
+        ], '创建密码本', async v => {
+          if (v.pw !== v.pw2) return '两次输入不一致';
+          return bridge.vaultSetup(v.pw);
+        });
+      });
+      return;
+    }
+    if (!st.unlocked) {
+      box.innerHTML = `<div class="row"><div class="grow"><div class="label">密码本已锁定</div>
+        <div class="desc">输入主密码解锁。错误 5 次后暂时锁定。</div></div>
+        <input class="input" id="vault-pw" type="password" placeholder="主密码" style="width:150px" aria-label="主密码">
+        <button class="btn primary" id="vault-unlock">解锁</button>
+        <button class="btn ghost" id="vault-import">导入备份</button></div>
+        <div id="vault-err" style="color:#c0392b;font-size:12.5px"></div>`;
+      const doUnlock = async () => {
+        const err = await bridge.vaultUnlock(box.querySelector('#vault-pw').value);
+        if (err) { box.querySelector('#vault-err').textContent = err; return; }
+        renderVault();
+      };
+      box.querySelector('#vault-unlock').addEventListener('click', doUnlock);
+      box.querySelector('#vault-pw').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+      box.querySelector('#vault-import').addEventListener('click', () => {
+        pwDialog('导入加密备份', [{ id: 'pw', label: '备份的主密码', type: 'password' }], '选择备份文件导入',
+          v => bridge.vaultImport(v.pw));
+      });
+      return;
+    }
+    const data = await bridge.vaultList();
+    if (!data) { renderVault(); return; }
+    const items = data.items || [];
+    box.innerHTML = `
+      <div class="row"><div class="grow"><div class="label">已解锁 · ${items.length} 条</div>
+        <div class="desc">密码掩码显示；点复制进剪贴板后自动清，不回流暂存箱</div></div>
+        <button class="btn primary" id="vault-add">＋ 添加</button>
+        <button class="btn ghost" id="vault-export">导出备份</button>
+        <button class="btn ghost" id="vault-chpw">改主密码</button>
+        <button class="btn ghost" id="vault-lock">锁定</button></div>
+      ${items.length ? items.map(it => `
+      <div class="row" style="align-items:flex-start">
+        <div class="grow" style="min-width:0">
+          <div style="font-size:13.5px;font-weight:600">${esc(it.name || '(未命名)')}</div>
+          <div class="desc">${esc(it.account || '')} · 密码 ${'•'.repeat(Math.min(it.pw_len || 0, 16))}${it.note ? ' · ' + esc(it.note) : ''}</div>
+        </div>
+        <div style="display:flex;gap:4px;flex:none">
+          <button class="btn ghost" data-vop="copy-account" data-id="${esc(it.id)}">复制账号</button>
+          <button class="btn ghost" data-vop="copy-pw" data-id="${esc(it.id)}">复制密码</button>
+          <button class="btn ghost" data-vop="edit" data-id="${esc(it.id)}">编辑</button>
+          <button class="btn ghost" data-vop="del" data-id="${esc(it.id)}">删除</button>
+        </div>
+      </div>`).join('') : '<div style="padding:16px;text-align:center;color:rgb(var(--ink-2));font-size:13px">还没有条目，点「＋ 添加」</div>'}`;
+    const entryDialog = (it) => {
+      pwDialog(it ? '编辑条目' : '添加条目', [
+        { id: 'name', label: '名称', value: it ? it.name : '' },
+        { id: 'account', label: '账号', value: it ? it.account : '' },
+        { id: 'password', label: it ? '密码（留空 = 不改）' : '密码', type: 'password' },
+        { id: 'note', label: '备注', value: it ? it.note : '' },
+      ], '保存', v => bridge.vaultSaveEntry({ id: it ? it.id : '', ...v }));
+    };
+    box.querySelector('#vault-add').addEventListener('click', () => entryDialog(null));
+    box.querySelector('#vault-lock').addEventListener('click', async () => { await bridge.vaultLock(); renderVault(); });
+    box.querySelector('#vault-export').addEventListener('click', async () => {
+      toast(await bridge.vaultExport() ? '加密备份已导出（仍需主密码打开）' : '已取消');
+    });
+    box.querySelector('#vault-chpw').addEventListener('click', () => {
+      pwDialog('改主密码', [
+        { id: 'old', label: '原主密码', type: 'password' },
+        { id: 'nw', label: '新主密码（至少 6 位）', type: 'password' },
+        { id: 'nw2', label: '再输一次新密码', type: 'password' },
+      ], '确认修改', async v => {
+        if (v.nw !== v.nw2) return '两次新密码不一致';
+        return bridge.vaultChangePassword(v.old, v.nw);
+      });
+    });
+    box.querySelectorAll('[data-vop]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const it = items.find(x => x.id === btn.dataset.id);
+        if (!it) return;
+        const op = btn.dataset.vop;
+        if (op === 'copy-account' || op === 'copy-pw') {
+          const err = await bridge.vaultCopy(it.id, op === 'copy-account' ? 'account' : 'password');
+          toast(err || '已复制，稍后自动清剪贴板');
+        } else if (op === 'edit') entryDialog(it);
+        else if (op === 'del') {
+          openModalDialog({
+            title: '删除条目',
+            bodyHtml: `<p style="margin:0;font-size:13px">确定删除「${esc(it.name || '')}」吗？不能恢复。</p>`,
+            footHtml: '<button type="button" class="btn ghost" id="vd-cancel">取消</button><button type="button" class="btn danger" id="vd-ok">删除</button>',
+            onMount(dlg) {
+              dlg.querySelector('#vd-cancel').addEventListener('click', () => dlg.close('cancel'));
+              dlg.querySelector('#vd-ok').addEventListener('click', async () => {
+                dlg.close('ok');
+                await bridge.vaultDelete(it.id);
+                renderVault();
+              });
+            },
+          });
+        }
+      });
+    });
+  }
+  renderVault();
 }

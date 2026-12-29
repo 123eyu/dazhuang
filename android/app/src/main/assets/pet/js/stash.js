@@ -1,13 +1,16 @@
 // 暂存抽屉（独立小窗，贴大壮侧边）：全部/文字/图片，点条目复制回剪贴板并关闭。
 // 关闭时清空 DOM 释放缩略图内存；列表数据只在打开期间持有。
 import { bridge } from './bridge.js';
-import { filterStashItems, stashTimeLabel } from './shared/stash_logic.js';
+import { filterStashItems, stashTimeLabel, applyStashSelect, selectAllStash, stashDragPayload } from './shared/stash_logic.js';
 import { esc } from './shared/modal.js';
 
 const root = document.getElementById('stash-root');
 let items = [];
 let tab = 'all';
+let vaultItems = null; // null=未解锁/未加载
 let sel = 0;
+let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选（stash9）
+let dragOutSuppressClick = false;
 let toastTimer = 0;
 
 function toast(msg) {
@@ -20,7 +23,37 @@ function toast(msg) {
 }
 
 function visible() {
-  return filterStashItems(items, tab, '');
+  return tab === 'vault' ? [] : filterStashItems(items, tab, '');
+}
+
+function vaultBody() {
+  if (vaultItems === null) {
+    return `<div class="empty">密码本已锁定<br>
+      <input id="vault-pw" type="password" placeholder="主密码" style="margin:10px 0;padding:7px 10px;border-radius:8px;border:1px solid #ccc;width:170px">
+      <br><button id="vault-unlock" style="padding:7px 18px;border-radius:8px;border:0;background:#e8730c;color:#fff;cursor:pointer">解锁</button>
+      <div id="vault-err" style="color:#c0392b;font-size:12px;margin-top:8px"></div>
+      <div style="font-size:11.5px;margin-top:6px">忘主密码无法找回；首次使用到管理页设置</div></div>`;
+  }
+  if (!vaultItems.length) return '<div class="empty">密码本是空的<br>到管理页添加条目</div>';
+  return vaultItems.map(it => `
+    <div class="item" data-vid="${esc(it.id)}">
+      <div class="body">
+        <div class="text">${esc(it.name || '(未命名)')}</div>
+        <div class="meta">${esc(it.account || '')} · 密码 ${'•'.repeat(Math.min(it.pw_len || 0, 16))}</div>
+      </div>
+      <div class="ops">
+        <button data-vop="account" title="复制账号">账号</button>
+        <button data-vop="password" title="复制密码">密码</button>
+      </div>
+    </div>`).join('');
+}
+
+async function refreshVault() {
+  const st = await bridge.vaultStatus();
+  if (!st.exists || !st.unlocked) { vaultItems = null; render(); return; }
+  const data = await bridge.vaultList();
+  vaultItems = data ? (data.items || []) : null;
+  render();
 }
 
 function render() {
@@ -29,13 +62,15 @@ function render() {
   const textN = items.filter(i => i.kind === 'text').length;
   const imgN = items.filter(i => i.kind === 'image').length;
   let body = '';
-  if (!list.length) {
+  if (tab === 'vault') {
+    body = vaultBody();
+  } else if (!list.length) {
     body = `<div class="empty">暂存箱是空的<br>复制文字或图片会自动存进来<br>也可以把图片文件拖到大壮身上</div>`;
   } else if (tab === 'image') {
     body = `<div class="grid">${list.map((it, i) => `
       <div class="cell ${i === sel ? 'sel' : ''}" data-id="${esc(it.id)}" data-i="${i}" title="${esc(it.name || '图片')} ${it.w}×${it.h}">
         <img src="${it.thumb || ''}" alt="">
-        ${it.pinned ? '<span class="pin">★</span>' : ''}
+        ${it.pinned ? '<span class="pin">★</span>' : ''}${picked.selected.includes(it.id) ? '<span class="check">✓</span>' : ''}
         <span class="badge">${stashTimeLabel(it.ts)}</span>
       </div>`).join('')}</div>`;
   } else {
@@ -67,17 +102,17 @@ function render() {
     <div class="drawer">
       <div class="head" id="drag-head" title="拖动移动抽屉">
         <span class="title">暂存箱</span>
-        <span class="count">文字 ${textN} · 图片 ${imgN}</span>
+        <span class="count">文字 ${textN} · 图片 ${imgN}${picked.selected.length ? ` · 已选 ${picked.selected.length}` : ''}</span>
         <span class="spacer"></span>
         <button class="icon-btn" id="btn-manage" title="打开管理页">⚙</button>
         <button class="icon-btn" id="btn-close" title="关闭 (Esc)">✕</button>
       </div>
       <div class="tabs" role="tablist">
-        ${[['all', '全部'], ['text', '文字'], ['image', '图片']].map(([k, n]) =>
+        ${[['all', '全部'], ['text', '文字'], ['image', '图片'], ['vault', '密码']].map(([k, n]) =>
           `<button role="tab" data-tab="${k}" class="${tab === k ? 'active' : ''}">${n}</button>`).join('')}
       </div>
       <div class="list" id="list">${body}</div>
-      <div class="foot"><span>点击复制回剪贴板</span><span>↑↓ 选择 · Enter 复制</span></div>
+      <div class="foot"><span>${tab === 'vault' ? '复制后自动清剪贴板，不回流暂存箱' : '点击复制回剪贴板'}</span><span>↑↓ 选择 · Enter 复制</span></div>
       <div class="toast"></div>
     </div>`;
   bind();
@@ -129,10 +164,65 @@ function bind() {
     bridge.openPanel('stash');
   });
   root.querySelectorAll('.tabs button').forEach(btn => {
-    btn.addEventListener('click', () => { tab = btn.dataset.tab; sel = 0; render(); });
+    btn.addEventListener('click', () => {
+      tab = btn.dataset.tab; sel = 0; picked = { selected: [], anchor: null };
+      if (tab === 'vault') refreshVault(); else render();
+    });
+  });
+  const vUnlock = root.querySelector('#vault-unlock');
+  if (vUnlock) {
+    const doUnlock = async () => {
+      const err = await bridge.vaultUnlock(root.querySelector('#vault-pw').value);
+      if (err) { root.querySelector('#vault-err').textContent = err; return; }
+      refreshVault();
+    };
+    vUnlock.addEventListener('click', doUnlock);
+    root.querySelector('#vault-pw').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+  }
+  root.querySelectorAll('[data-vid]').forEach(el => {
+    el.querySelectorAll('[data-vop]').forEach(btn => {
+      btn.addEventListener('click', async e => {
+        e.stopPropagation();
+        const err = await bridge.vaultCopy(el.dataset.vid, btn.dataset.vop);
+        if (err) { toast(err); refreshVault(); return; }
+        toast('已复制，稍后自动清');
+        setTimeout(() => bridge.stashCloseDrawer(), 500);
+      });
+    });
   });
   root.querySelectorAll('[data-id]').forEach(el => {
+    el.addEventListener('mousedown', e => {
+      if (e.button !== 0 || e.target.closest('[data-op]')) return;
+      const startX = e.clientX, startY = e.clientY;
+      const dragId = el.dataset.id;
+      let started = false;
+      const onMove = async ev => {
+        if (started || Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        started = true;
+        dragOutSuppressClick = true;
+        const payload = stashDragPayload(visible(), picked.selected, dragId);
+        try {
+          const dropped = await bridge.stashDragOut(payload.ids);
+          if (dropped) toast(`已拖出 ${payload.ids.length} 条`);
+        } catch (err) { toast(String(err)); }
+        setTimeout(() => { dragOutSuppressClick = false; }, 300);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
     el.addEventListener('click', async e => {
+      if (dragOutSuppressClick) return;
+      if ((e.ctrlKey || e.metaKey || e.shiftKey) && !e.target.closest('[data-op]')) {
+        const ids = visible().map(x => x.id);
+        picked = applyStashSelect(picked, ids, Number(el.dataset.i) || 0,
+          { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
+        render();
+        return;
+      }
       const it = items.find(x => x.id === el.dataset.id);
       const opBtn = e.target.closest('[data-op]');
       if (opBtn && it) {
@@ -159,7 +249,17 @@ function bind() {
 
 document.addEventListener('keydown', e => {
   const list = visible();
-  if (e.key === 'Escape') { bridge.stashCloseDrawer(); return; }
+  if (e.key === 'Escape') {
+    if (picked.selected.length) { picked = { selected: [], anchor: null }; render(); return; }
+    bridge.stashCloseDrawer(); return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A') && tab !== 'vault'
+      && !e.target.closest('input')) {
+    e.preventDefault();
+    picked = selectAllStash(visible().map(x => x.id));
+    render();
+    return;
+  }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
     sel = Math.min(Math.max(0, sel + (e.key === 'ArrowDown' ? 1 : -1)), Math.max(0, list.length - 1));
@@ -168,20 +268,22 @@ document.addEventListener('keydown', e => {
     if (el) el.scrollIntoView({ block: 'nearest' });
   } else if (e.key === 'Enter') {
     copyItem(list[sel]);
-  } else if (e.key === '1' || e.key === '2' || e.key === '3') {
-    tab = ['all', 'text', 'image'][Number(e.key) - 1];
+  } else if (['1', '2', '3', '4'].includes(e.key) && !e.target.closest('input')) {
+    tab = ['all', 'text', 'image', 'vault'][Number(e.key) - 1];
     sel = 0;
-    render();
+    if (tab === 'vault') refreshVault(); else render();
   }
 });
 
 async function boot() {
   try { await bridge.init(); } catch (_) { /* 忽略 */ }
-  bridge.on('stash-open', () => { sel = 0; refresh(); });
+  bridge.on('stash-open', () => { sel = 0; picked = { selected: [], anchor: null }; refresh(); });
   bridge.on('stash-changed', () => refresh());
   bridge.on('stash-closed', () => {
     // 关抽屉释放缩略图与列表内存，不常驻
     items = [];
+    vaultItems = null;
+    picked = { selected: [], anchor: null };
     root.innerHTML = '';
   });
   refresh();

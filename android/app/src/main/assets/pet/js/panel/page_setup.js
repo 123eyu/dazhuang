@@ -25,8 +25,6 @@ export function renderSetup() {
         <div class="grid2">
           <div class="row"><div class="grow"><div class="label">剪贴板提醒</div></div>${switchHtml(!!p.clip, 'clip')}</div>
           <div class="row"><div class="grow"><div class="label">听歌检测</div></div>${switchHtml(!!p.music, 'music')}</div>
-          <div class="row"><div class="grow"><div class="label">性能模式</div><div class="desc">待机降帧、画面无变化不重绘、常开特效粒子减半，降低 CPU 与发热；待机动画略不如全帧顺滑，拖拽/抛飞/互动/提醒/预览自动恢复全帧</div></div>${switchHtml(!!p.perf_mode, 'perf_mode')}</div>
-          <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围，橙色=摸头判定区（眼框推导，无眼框按上半身降级并标注）、蓝虚线框=身体区；圆环打开时另显示扇区边界/中心圆/触发半径（品红外圈=1.3R判定边界）。判断裁切与判定范围用，关闭不显示、不影响穿透、拖拽与判定</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
         </div>
       </div>` : `
       <div class="section setting-group">
@@ -49,8 +47,6 @@ export function renderSetup() {
         <div class="row"><div class="grow"><div class="label">键盘监听</div><div class="desc">敲键盘时切换打字互动（关闭可降低 CPU 占用）</div></div>${switchHtml(p.key_log !== 0, 'key_log')}</div>
         <div class="row"><div class="grow"><div class="label">听歌检测</div><div class="desc">扬声器播放声音时自动戴耳机（仅 Windows）</div></div>${switchHtml(!!p.music, 'music')}</div>
         <div class="row"><div class="grow"><div class="label">剪贴板提醒</div><div class="desc">复制文字后头顶提示；暂存箱开启时在暂存条目上加提醒、点角色照常互动，关闭暂存时点角色快速加提醒</div></div>${switchHtml(!!p.clip, 'clip')}</div>
-        <div class="row"><div class="grow"><div class="label">性能模式</div><div class="desc">待机降到约 14fps、画面无变化不重绘、微动低频更新、常开特效粒子减半，Surface/核显/打游戏时更省 CPU 与电量；代价是待机动画略不如全帧顺滑，拖拽/抛飞/互动/提醒/预览自动恢复全帧，结束回落</div></div>${switchHtml(!!p.perf_mode, 'perf_mode')}</div>
-        <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围，橙色=摸头判定区（眼框推导，无眼框按上半身降级并标注）、蓝虚线框=身体区；圆环打开时另显示扇区边界/中心圆/触发半径（品红外圈=1.3R判定边界）。判断裁切与判定范围用，关闭不显示、不影响穿透、拖拽与判定</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
       </div>
       <div class="section setting-group">
         <div class="section-title">快捷键</div>
@@ -62,6 +58,11 @@ export function renderSetup() {
       </div>`}
       <div class="section setting-group">
         <div class="section-title">系统与配置</div>
+        <div class="row"><div class="grow"><div class="label">性能模式</div><div class="desc">待机降到约 14fps、画面无变化不重绘、微动低频更新、常开特效粒子减半，Surface/核显/打游戏时更省 CPU 与电量；代价是待机动画略不如全帧顺滑，拖拽/抛飞/互动/提醒/预览自动恢复全帧，结束回落</div></div>${switchHtml(!!p.perf_mode, 'perf_mode')}</div>
+        <div class="row"><div class="grow"><div class="label">开发者模式：显示覆盖范围</div><div class="desc">红框/红斜纹=窗口实际覆盖（挡点击）范围，绿框=人物可见像素范围，橙色=摸头判定区（眼框推导，无眼框按上半身降级并标注）、蓝虚线框=身体区；圆环打开时另显示扇区边界/中心圆/触发半径（品红外圈=1.3R判定边界）。判断裁切与判定范围用，关闭不显示、不影响穿透、拖拽与判定</div></div>${switchHtml(!!p.dev_overlay, 'dev_overlay')}</div>
+        ${mobile || (bridge.info && bridge.info.platform === 'macos') ? '' : `
+        <div class="row"><div class="grow"><div class="label">悬停系统信息</div><div class="desc">鼠标在大壮身上静止悬停达到设定秒数，弹出网络/CPU/内存/硬盘信息窗（每秒刷新、可滚动，移开或点击大壮关闭；仅显示期间采样）</div></div>${switchHtml(p.hover_info !== 0, 'hover_info')}</div>
+        <div class="row"><div class="grow"><div class="label">悬停触发时长（秒）</div><div class="desc">默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="hover-info-secs" step="0.5" min="0" value="${Number.isFinite(Number(p.hover_info_secs)) && Number(p.hover_info_secs) > 0 ? Number(p.hover_info_secs) : 3}" aria-label="悬停触发时长秒"></div>`}
         ${mobile ? '' : `<div class="row"><div class="grow"><div class="label">开机自启</div><div class="desc">登录系统后自动启动桌宠</div></div>${switchHtml(!!p.autostart, 'autostart')}</div>`}
         <div class="row"><div class="grow"><div class="label">配置文件</div>
           <div class="desc">所有设置、统计与提醒统一保存在单个 <code>pet.ini</code> 中，可直接拷贝迁移。</div></div>
@@ -133,6 +134,13 @@ export function renderSetup() {
               : '桌宠与任务栏重叠时保持在任务栏之上（遇到全屏应用自动让位）';
           }
         }
+        scheduleSave();
+      });
+      const his = scope.querySelector('#hover-info-secs');
+      if (his) his.addEventListener('change', () => {
+        const n = Number(his.value);
+        PS.cfg.pet.hover_info_secs = (Number.isFinite(n) && n > 0) ? n : 3;
+        his.value = PS.cfg.pet.hover_info_secs;
         scheduleSave();
       });
       const helpBtn = scope.querySelector('#btn-open-help');

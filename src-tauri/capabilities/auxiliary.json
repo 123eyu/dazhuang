@@ -7,7 +7,8 @@
     "fx",
     "shot",
     "stash",
-    "pin-*"
+    "pin-*",
+    "sysinfo"
   ],
   "permissions": [
     "core:event:allow-listen",

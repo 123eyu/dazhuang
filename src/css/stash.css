@@ -100,3 +100,9 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgb(var(--brand))
   opacity: 0; transition: opacity 0.18s;
 }
 .toast.show { opacity: 1; }
+.item.picked, .cell.picked { background: rgba(var(--brand), 0.16); border-color: rgb(var(--brand)); box-shadow: 0 0 0 2px rgba(var(--brand), 0.45); }
+.cell .check {
+  position: absolute; left: 4px; top: 4px; width: 18px; height: 18px;
+  background: rgb(var(--brand)); color: #fff; border-radius: 50%;
+  font-size: 12px; line-height: 18px; text-align: center;
+}

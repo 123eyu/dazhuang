@@ -5,6 +5,7 @@ import { monitorAt, clampToVisibleMonitors } from './geometry.js';
 import { layoutNow, moveWindow } from './seat.js';
 import { clearDragRaf, cancelHold } from './physics.js';
 import { pickUserLoopAction, stashAnchorRect } from './main.js';
+import { ringCommandLabel, normalizeRingCommand } from '../shared/ring_command.js';
 
 // ---------- 圆环快捷菜单 ----------
 const RING_R = 112;
@@ -20,9 +21,11 @@ export function ringItems() {
       : path.replace(/^.*[\\/]/, ''));
     return {
       kind,
-      // path 供 fx 层提取真图标（网址/添加扇区前端不取图标，走矢量兜底）
+      // path 供 fx 层提取真图标（网址/添加/命令预设走矢量兜底，自定义 exe 取真图标）
       path,
-      label: raw.replace(/\s+/g, ' ').slice(0, 24) || (kind === 'url' ? '网址' : '文件')
+      cmd: kind === 'command' ? String(it.cmd || '') : '',
+      label: (raw || (kind === 'command' ? ringCommandLabel(it.cmd) : '')).replace(/\s+/g, ' ').slice(0, 24)
+        || (kind === 'url' ? '网址' : kind === 'command' ? '系统命令' : '文件')
     };
   });
   // 暂存扇区可选（默认关）：插在快捷项之后、「添加」之前，不打乱快捷项索引
@@ -119,7 +122,16 @@ export function resolveRing() {
   if (it.kind === 'add') { bridge.openPanel('ring'); return; }
   if (it.kind === 'stash') { bridge.stashToggleDrawer(stashAnchorRect()); return; }
   const item = (S.cfg.ring || [])[r.active];
-  if (!item || !item.path) return;
+  if (!item) return;
+  if (item.kind === 'command') {
+    const norm = normalizeRingCommand(item.cmd, item.path);
+    if (!norm) { engine.setOSD('info', '系统命令配置无效', 0, 2.6); return; }
+    bridge.runRingCommand(norm.cmd, norm.path).then(err => {
+      if (err) engine.setOSD('info', err, 0, 2.6);
+    });
+    return;
+  }
+  if (!item.path) return;
   bridge.openPath(item.path).then(ok => {
     if (ok) return;
     engine.setOSD('info', item.kind === 'url' ? '网址打不开，检查链接' : '找不到这个文件或文件夹', 0, 2.6);

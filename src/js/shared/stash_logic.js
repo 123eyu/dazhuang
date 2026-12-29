@@ -69,6 +69,12 @@ export function stashEntryAction(trigger, pet) {
   }
 }
 
+/** 抽屉开关状态机（stash7）：以期望状态为准，不以 is_visible 猜。
+ * 期望开但实际不可见（被钉图/失焦竞态压掉）时 toggle 必须重开而不是反关。 */
+export function drawerToggleDecision(desiredOpen, visible) {
+  return desiredOpen && visible ? 'close' : 'open';
+}
+
 /**
  * 淘汰：items 按时间倒序（新→旧）。每类保留 max 条，置顶不计入淘汰且永不删
  * （置顶数可超过 max，用户自己置顶的不该被上限吃掉）。
@@ -122,8 +128,11 @@ export function visibleAnchorRect({ win = null, lay = null, box = null, unit = 1
 }
 
 /** 抽屉失焦是否关闭：拖动中/刚拖完宽限内不关（原生拖拽会短暂失焦）。 */
-export function drawerBlurShouldClose({ dragging = false, dragEndedAt = 0, nowMs = 0, graceMs = 500 } = {}) {
-  if (dragging) return false;
+export function drawerBlurShouldClose({ dragging = false, draggingOut = false, dragEndedAt = 0, nowMs = 0, graceMs = 500,
+  desiredOpen = true, openedAgoMs = Infinity, dragEndedAgoMs = Infinity } = {}) {
+  if (!desiredOpen || dragging || draggingOut) return false; // 拖出期间不失焦秒关（stash9）
+  if (openedAgoMs < 800) return false; // 打开后宽限：钉图/截图窗焦点洗牌不秒关（stash7）
+  if (dragEndedAgoMs < 500) return false;
   if (dragEndedAt && nowMs - dragEndedAt < graceMs) return false;
   return true;
 }
@@ -176,4 +185,50 @@ export function stashTimeLabel(ts, nowMs) {
   const yest = new Date(now); yest.setDate(now.getDate() - 1);
   if (d.toDateString() === yest.toDateString()) return `昨天 ${hh}:${mm}`;
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+/** 多选状态机（stash9）：selected 为 id 数组（保持可见顺序由调用方渲染），anchor 为 Shift 锚点下标。
+ * Ctrl 点选切换单个；Shift 连选锚点到当前（含两端，Ctrl+Shift 追加不清空）；
+ * 普通点击不走这里（保持复制行为）。ids 为当前筛选可见 id 顺序。 */
+export function applyStashSelect(state, ids, index, { ctrl = false, shift = false } = {}) {
+  const list = ids || [];
+  const id = list[index];
+  if (id === undefined) return state;
+  let selected = [...(state.selected || [])];
+  let anchor = state.anchor;
+  if (shift && anchor !== null && anchor !== undefined && list[anchor] !== undefined) {
+    const [a, b] = anchor <= index ? [anchor, index] : [index, anchor];
+    const range = list.slice(a, b + 1);
+    selected = ctrl ? [...new Set([...selected, ...range])] : range;
+  } else if (ctrl) {
+    selected = selected.includes(id) ? selected.filter(x => x !== id) : [...selected, id];
+    anchor = index;
+  } else {
+    selected = [id];
+    anchor = index;
+  }
+  // 按可见顺序归一，拖出顺序与列表一致；已不在筛选内的旧选中保留在末尾
+  const order = new Map(list.map((x, i) => [x, i]));
+  selected.sort((x, y) => (order.get(x) ?? 1e9) - (order.get(y) ?? 1e9));
+  return { selected, anchor };
+}
+
+/** Ctrl+A：全选当前筛选（替换旧选中），锚点归零。 */
+export function selectAllStash(ids) {
+  return { selected: [...(ids || [])], anchor: (ids || []).length ? 0 : null };
+}
+
+/** 拖出清单：拖的条目在选中集内→拖全部选中（可见顺序）；不在→只拖它自己（单张未选直接拖）。
+ * 返回 { ids, imageIds, textIds }，文字由 Rust 拼临时 txt 与图片一起按文件拖出。 */
+export function stashDragPayload(items, selected, dragId) {
+  const list = items || [];
+  const sel = new Set(selected || []);
+  const chosen = sel.has(dragId) && sel.size > 1
+    ? list.filter(it => sel.has(it.id))
+    : list.filter(it => it.id === dragId);
+  return {
+    ids: chosen.map(it => it.id),
+    imageIds: chosen.filter(it => it.kind === 'image').map(it => it.id),
+    textIds: chosen.filter(it => it.kind === 'text').map(it => it.id),
+  };
 }

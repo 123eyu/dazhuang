@@ -44,6 +44,8 @@ export const S = {
   hoverInside: false, hoverT0: 0, shyUntil: 0, typingUntil: 0,
   typingActive: false, shyActive: false,
   musicOn: false, musicLoudT0: 0, musicLoudLast: 0, noteAt: 0, audioAt: 0,
+  // 截图/电源互动（stash8）：kind=shot|power|unplug|lowbatt，editing 仅截图编辑期
+  react: { kind: '', active: false, editing: false, until: 0, actId: '' },
   remind: null, lastKey: 0, hidden: false, autoHidden: false,
   clipText: '', clipAt: 0, followPausedUntil: 0,
   seat: null, seatDirty: false, skipNextSeatFall: false, attached: null, dropHoldId: 0, snapHold: null, seatApplied: null, statSaveAt: 0, maskAt: 0, lastMask: null,

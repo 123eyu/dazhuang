@@ -456,6 +456,12 @@ export const DEFAULTS = {
     follow: 0, pin: 0, seq: 1, key_log: 1, pin_topmost: 1,
     // 打字结束保持时长（秒）：停打后打字表情保持这么久再切回；默认 3 秒（旧写死 1.2 太快），上限用户自设不钳制
     typing_hold: 3,
+    // 截图结束保持时长（秒）：截图关窗后截图表情保持这么久再切回；默认 3 秒，上限自设不钳制
+    shot_hold: 3,
+    // 电源事件保持时长（秒）：接通电源/电量低动作保持这么久再切回；上限自设不钳制
+    power_hold: 4,
+    // 低电量阈值（%）：跌破且未接电源提醒一次；默认 20，上限自设不钳制
+    lowbatt_pct: 20,
     loop: DEFAULT_LOOP.slice(),
     action_order: ACTIONS.map(a => a[0]),
     hide_key: 'Ctrl+Alt+H', clip: 1, music: 1, remember: 1, right_click: 1,
@@ -491,13 +497,17 @@ export const DEFAULTS = {
     perf_mode: 0,
     // 开发者模式：显示覆盖范围（默认关，红框=窗口/裁切挡点击范围，绿框=可见像素盒）
     dev_overlay: 0,
+    // 悬停系统信息窗（默认开，静止悬停秒数可调，上限自设不钳制；仅 Windows）
+    hover_info: 1, hover_info_secs: 3,
+    // 密码本：自动锁分钟（0=不自动锁）/ 复制后清剪贴板秒数（0=不清）
+    vault_lock_mins: 5, vault_clip_secs: 20,
     // 网络代理设置（system: 跟随系统代理 / direct: 直连 / custom: 自定义代理）
     proxy_mode: 'system',
     proxy_url: '',
     // 头部互动（戳/按压/摸头/连戳）：开关、阈值、自定义台词、动作槽覆盖
     interact: defaultInteractConfig()
   },
-  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0 },
+  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0, shots: 0, power: 0, lowbatt: 0 },
   chars: {},
   ring: [],
   inst: {}
@@ -506,8 +516,8 @@ export const DEFAULTS = {
 const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay',
-  'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring']);
-const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'stash_text_max', 'stash_image_max',
+  'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring', 'hover_info']);
+const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
 
@@ -639,6 +649,21 @@ export function normalizeTypingHold(v) {
   const n = Number(v);
   return (Number.isFinite(n) && n > 0) ? n : TYPING_HOLD_DEFAULT;
 }
+/** 截图保持时长（秒）：同打字口径，只防无效值，上限不钳制。 */
+export function normalizeShotHold(v) {
+  const n = Number(v);
+  return (Number.isFinite(n) && n > 0) ? n : TYPING_HOLD_DEFAULT;
+}
+/** 电源事件保持时长（秒）：同口径，只防无效值，上限不钳制。 */
+export function normalizePowerHold(v) {
+  const n = Number(v);
+  return (Number.isFinite(n) && n > 0) ? n : 4;
+}
+/** 低电量阈值（%）：只防无效值，上限不钳制。 */
+export function normalizeLowbattPctCfg(v) {
+  const n = Number(v);
+  return (Number.isFinite(n) && n > 0) ? n : 20;
+}
 
 export function loadConfig(text, availableKeys) {
   const cfg = JSON.parse(JSON.stringify(DEFAULTS));
@@ -727,6 +752,9 @@ export function loadConfig(text, availableKeys) {
   cfg.pet.switch_max = Number.isFinite(swMaxRaw) ? Math.max(cfg.pet.switch_min, Math.min(180, swMaxRaw)) : Math.max(cfg.pet.switch_min, 20);
   cfg.pet.frame_speed = Number.isFinite(fSpdRaw) ? Math.max(0.2, Math.min(4.0, fSpdRaw)) : 1.0;
   cfg.pet.typing_hold = normalizeTypingHold(pet.typing_hold);
+  cfg.pet.shot_hold = normalizeShotHold(pet.shot_hold);
+  cfg.pet.power_hold = normalizePowerHold(pet.power_hold);
+  cfg.pet.lowbatt_pct = normalizeLowbattPctCfg(pet.lowbatt_pct);
   // 暂存箱上限只防无效值不钳制；右键动作老配置由 right_click 迁移（安卓长按仍读 right_click）
   cfg.pet.stash_text_max = normalizeStashMax(pet.stash_text_max, STASH_TEXT_MAX_DEFAULT);
   cfg.pet.stash_image_max = normalizeStashMax(pet.stash_image_max, STASH_IMAGE_MAX_DEFAULT);
@@ -753,7 +781,10 @@ export function loadConfig(text, availableKeys) {
     poke: parseInt(st.poke || '0', 10) || 0,
     pet: parseInt(st.pet || '0', 10) || 0,
     press: parseInt(st.press || '0', 10) || 0,
-    cry: parseInt(st.cry || '0', 10) || 0
+    cry: parseInt(st.cry || '0', 10) || 0,
+    shots: parseInt(st.shots || '0', 10) || 0,
+    power: parseInt(st.power || '0', 10) || 0,
+    lowbatt: parseInt(st.lowbatt || '0', 10) || 0
   };
 
   cfg.reminders = [];
@@ -831,16 +862,19 @@ export function loadConfig(text, availableKeys) {
       action_order: cfg.pet.action_order.slice()
     };
   }
-  // 圆环快捷菜单：[ringN] kind=file|dir|url path=... name=...
+  // 圆环快捷菜单：[ringN] kind=file|dir|url|command path=... name=... cmd=预设id
   cfg.ring = [];
   for (const name of ini.order) {
     if (!/^ring\d+$/.test(name)) continue;
     const s = ini.sections[name] || {};
-    if (!s.path) continue;
+    const kind = ['file', 'dir', 'url', 'command'].includes(s.kind) ? s.kind : 'file';
+    if (kind !== 'command' && !s.path) continue;
+    if (kind === 'command' && !s.cmd) continue;
     cfg.ring.push({
-      kind: ['file', 'dir', 'url'].includes(s.kind) ? s.kind : 'file',
-      path: decodeIniText(s.path),
-      name: decodeIniText(s.name || '')
+      kind,
+      path: decodeIniText(s.path || ''),
+      name: decodeIniText(s.name || ''),
+      cmd: kind === 'command' ? String(s.cmd || '').trim() : ''
     });
   }
   // 多只大壮：[inst:N] variant/action/scale/x/y
@@ -1029,6 +1063,9 @@ export function serializeConfig(cfg) {
   push('stash_ring', p.stash_ring ? '1' : '0');
   push('key_log', p.key_log ? '1' : '0');
   push('typing_hold', String(normalizeTypingHold(p.typing_hold)));
+  push('shot_hold', String(normalizeShotHold(p.shot_hold)));
+  push('power_hold', String(normalizePowerHold(p.power_hold)));
+  push('lowbatt_pct', String(normalizeLowbattPctCfg(p.lowbatt_pct)));
   push('pin_topmost', p.pin_topmost ? '1' : '0');
   push('music_peak', (Number.isFinite(Number(p.music_peak)) ? Number(p.music_peak) : 0.003).toFixed(5));
   push('skin', p.skin || DEFAULT_SKIN);
@@ -1048,6 +1085,10 @@ export function serializeConfig(cfg) {
   push('inst_collide', p.inst_collide !== 0 ? '1' : '0');
   push('perf_mode', p.perf_mode ? '1' : '0');
   push('dev_overlay', p.dev_overlay ? '1' : '0');
+  push('hover_info', p.hover_info !== 0 ? '1' : '0');
+  push('vault_lock_mins', String(Number.isFinite(Number(p.vault_lock_mins)) && Number(p.vault_lock_mins) >= 0 ? Number(p.vault_lock_mins) : 5));
+  push('vault_clip_secs', String(Number.isFinite(Number(p.vault_clip_secs)) && Number(p.vault_clip_secs) >= 0 ? Number(p.vault_clip_secs) : 20));
+  push('hover_info_secs', String(Number.isFinite(Number(p.hover_info_secs)) && Number(p.hover_info_secs) > 0 ? Number(p.hover_info_secs) : 3));
   push('proxy_mode', ['system', 'direct', 'custom'].includes(p.proxy_mode) ? p.proxy_mode : 'system');
   push('proxy_url', p.proxy_url || '');
   lines.push(`interact = ${encodeIniText(JSON.stringify(normalizeInteractConfig(p.interact)))}`);
@@ -1064,6 +1105,9 @@ export function serializeConfig(cfg) {
   lines.push(`pet = ${cfg.stat.pet | 0}`);
   lines.push(`press = ${cfg.stat.press | 0}`);
   lines.push(`cry = ${cfg.stat.cry | 0}`);
+  lines.push(`shots = ${cfg.stat.shots | 0}`);
+  lines.push(`power = ${cfg.stat.power | 0}`);
+  lines.push(`lowbatt = ${cfg.stat.lowbatt | 0}`);
   for (const cid of Object.keys(cfg.chars || {})) {
     const cs = cfg.chars[cid];
     if (!cs) continue;
@@ -1098,6 +1142,7 @@ export function serializeConfig(cfg) {
     ring.forEach((it, i) => {
       lines.push('', `[ring${i + 1}]`);
       lines.push(`kind = ${iniSingleLine(it.kind || 'file')}`);
+      if (it.kind === 'command') lines.push(`cmd = ${iniSingleLine(it.cmd || '')}`);
       lines.push(`path = ${encodeIniText(it.path || '')}`);
       if (it.name) lines.push(`name = ${encodeIniText(it.name)}`);
     });

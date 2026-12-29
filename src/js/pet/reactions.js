@@ -2,7 +2,10 @@
 import { bridge } from '../bridge.js';
 import { resolveAssetUrls } from '../character.js';
 import { engine, IS_MAIN, KEY_COOLDOWN, REMIND_SHOW, CLIP_EXPIRE, MUSIC_STOP, S, wall, now } from './state.js';
-import { normalizeTypingHold } from '../config.js';
+import { normalizeTypingHold, normalizeShotHold, normalizePowerHold } from '../config.js';
+import { normalizeInteractConfig, pickInteractLine } from '../shared/interact_logic.js';
+import { shotReactEvent, shotReactExpired, shotReactAllowed, resolveShotAction } from '../shared/shot_react.js';
+import { createPowerState, stepPower } from '../shared/power_react.js';
 import { currentScale } from './geometry.js';
 import { layoutNow } from './seat.js';
 import { pickUserLoopAction } from './main.js';
@@ -17,6 +20,7 @@ export function onKey(p) {
   S.lastKey = t;
   S.cfg.stat.keys = (S.cfg.stat.keys || 0) + 1;
   S.dirty = true;
+  if (S.react && S.react.active) return; // 截图/电源互动优先，打字不抢
   const typingAct = engine.resolveBinding('typing');
   // 角色未配置「敲键盘」动作时仅计按键统计，不触发飘动键盘按键动画或打断当前动作
   if (!typingAct || !engine.hasAction(typingAct)) return;
@@ -76,6 +80,121 @@ export function stopMusic(t) {
   const musicAct = engine.resolveBinding('music');
   if (musicAct && engine.act === musicAct && !S.hoverPreview) {
     engine.setAction(pickUserLoopAction(), t, { dwell: 3 });
+  }
+}
+
+// ---------- 截图 / 电源互动（stash8，与打字/听歌同级） ----------
+// 优先级：提醒/拖拽/抛飞/演出/偷看/预览（硬状态）> 截图 > 电源事件 > 打字 > 听歌。
+// 未绑动作不切（只台词/特效/计数）；开关关不触发不计数；额外大壮不响应。
+const powerState = createPowerState();
+const REACT_SLOT = { shot: 'shot', power: 'power', unplug: 'power', lowbatt: 'lowbatt' };
+const REACT_FX = { shot: 'shot', power: 'power', unplug: 'power', lowbatt: 'lowbatt' };
+
+function reactCfg() {
+  return normalizeInteractConfig(S.cfg && S.cfg.pet && S.cfg.pet.interact);
+}
+function reactFlags() {
+  return {
+    isMain: IS_MAIN, ready: S.ready, hidden: S.hidden, autoHidden: S.autoHidden,
+    remind: !!S.remind, dragging: S.dragging, phys: !!S.phys, show: !!S.show,
+    peek: !!S.peek, hoverPreview: !!S.hoverPreview, reloading: S.reloading,
+  };
+}
+function reactSay(kind) {
+  const cfg = reactCfg();
+  if (!cfg.bubble) return;
+  const text = pickInteractLine(cfg.lines, S.charSpec && S.charSpec.interactLines, kind);
+  if (text) engine.sayBubble(text, 2.2, 0.5, 0.25, now());
+}
+function bumpReactStat(key) {
+  if (!S.cfg || !S.cfg.stat) return;
+  S.cfg.stat[key] = (S.cfg.stat[key] || 0) + 1;
+  S.dirty = true;
+}
+
+/** 触发一类互动：shot 进入编辑保持，power/unplug/lowbatt 计时保持。 */
+function triggerReact(kind, t) {
+  const cfg = reactCfg();
+  if (!cfg.enabled || !cfg[kind]) return false;
+  if (S.hidden || S.autoHidden) return false;
+  // 截图进行中电源事件不抢（编辑优先）；电源保持中截图可抢占
+  if (S.react.active && S.react.kind === 'shot' && kind !== 'shot') return false;
+  const slot = REACT_SLOT[kind];
+  const act = resolveShotAction(cfg.actions[slot], S.charSpec && S.charSpec.bindings,
+    id => engine.hasAction(id));
+  S.react.kind = kind;
+  S.react.actId = act || '';
+  if (kind === 'shot') {
+    shotReactEvent(S.react, 'start', t, 0);
+    bumpReactStat('shots');
+  } else {
+    S.react.active = true;
+    S.react.editing = false;
+    S.react.until = t + normalizePowerHold(S.cfg && S.cfg.pet && S.cfg.pet.power_hold);
+    bumpReactStat(kind === 'lowbatt' ? 'lowbatt' : 'power');
+    reactSay(kind);
+  }
+  engine.noteFxEvent(REACT_FX[kind], 2.2, t);
+  S.typingActive = false;
+  S.shyActive = false;
+  return true;
+}
+
+/** Rust start_shot 成功/close_shot 统一发 shot-react（所有截图入口共用）。 */
+export function onShotReact(p) {
+  if (!IS_MAIN || !p) return;
+  const t = now();
+  if (p.phase === 'start') {
+    triggerReact('shot', t);
+  } else if (p.phase === 'end') {
+    if (S.react.active && S.react.kind === 'shot' && S.react.editing) {
+      shotReactEvent(S.react, 'end', t, normalizeShotHold(S.cfg && S.cfg.pet && S.cfg.pet.shot_hold));
+      reactSay('shot'); // 关窗后才看得见台词
+      engine.noteFxEvent('shot', 2.2, t);
+    }
+  }
+}
+
+/** Rust 30 秒低频电源采样；跃迁判定在 shared/power_react，只触发一次。 */
+export function onPowerState(p) {
+  if (!IS_MAIN || !p) return;
+  const cfg = reactCfg();
+  const events = stepPower(powerState, p, {
+    threshold: S.cfg && S.cfg.pet && S.cfg.pet.lowbatt_pct,
+    unplugEnabled: !!(cfg.enabled && cfg.unplug),
+  });
+  for (const ev of events) triggerReact(ev, now());
+}
+
+/**
+ * 主循环守护：互动保持期内切到绑定动作（硬状态解除后补切），
+ * 到期切回（听歌中回听歌动作，否则回日常轮换）；被用户戳走不拽回。
+ */
+export function updateReact(t, busy) {
+  const r = S.react;
+  if (!r || !r.active) return;
+  if (shotReactExpired(r, t)) {
+    if (!busy) {
+      const wasAct = r.actId;
+      r.active = false; r.editing = false; r.until = 0; r.kind = ''; r.actId = '';
+      if (wasAct && engine.act === wasAct) {
+        const musicAct = engine.resolveBinding('music');
+        if (S.musicOn && musicAct) engine.setAction(musicAct, t, { dwell: 1e9 });
+        else engine.setAction(pickUserLoopAction(), t, { dwell: 2.5 });
+      }
+    }
+    return;
+  }
+  if (!shotReactAllowed(reactCfg(), reactFlags())) return;
+  // 绑定可能在保持期内被面板改掉：跟随最新解析，未绑则不切
+  const slot = REACT_SLOT[r.kind];
+  const act = resolveShotAction(reactCfg().actions[slot], S.charSpec && S.charSpec.bindings,
+    id => engine.hasAction(id));
+  r.actId = act || '';
+  if (act && engine.act !== act && !engine.blend && !throwGuardActive(t)) {
+    engine.setAction(act, t, { dwell: 1e9 });
+  } else if (act && engine.act === act) {
+    engine.dwellUntil = Math.max(engine.dwellUntil, t + 60);
   }
 }
 

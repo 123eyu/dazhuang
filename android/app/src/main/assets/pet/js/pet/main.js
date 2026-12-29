@@ -7,7 +7,7 @@ import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorO
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
 import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag, ringItems } from './ring.js';
 import { exitPeek, maybeSnapEdge, updatePeek, onFolderNew, onSummon, updateCollide, onPointerDown, onPointerMove, pollDragCursor, onPointerUp, onPointerCancel, abortDrag, cancelHold, watchViewport, updatePhysics } from './physics.js';
-import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind } from './reactions.js';
+import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind, onShotReact, onPowerState, updateReact } from './reactions.js';
 import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg, isInteractPausingSwitch } from './interact.js';
 import { applyReminderOps } from '../shared/save_merge.js';
 import { pickDistinct } from '../shared/inst_dedup.js';
@@ -18,6 +18,7 @@ import { devOverlayOn, devOverlayRects, drawDevOverlay, devHeadOverlay, ringDevG
 import { statSaveDue, snapshotUnchanged, persistDelaySec } from '../shared/persist_logic.js';
 import { CROP_MARGIN, visibleBoxRect, unionBoxes } from '../shared/android_crop.js';
 import { stashEntryAction, visibleAnchorRect } from '../shared/stash_logic.js';
+import { createHoverInfoState, stepHoverInfo, headHoldAction } from '../shared/hover_info.js';
 
 // 只有桌面端常驻旋转留白；移动端每帧扩窗会让悬浮窗在拖拽中抖动、偏离手指
 engine._onDragSpinPadSync = () => { if (bridge.isDesktop()) syncDragSpinPad(true); };
@@ -67,6 +68,37 @@ function reportStashAnchor() {
   if (key === _anchorSent) return;
   _anchorSent = key;
   bridge.stashSetAnchor(a);
+}
+// 悬停系统信息窗：静止悬停达阈值弹出，移开/点击关闭；仅悬停或显示期间轮询光标（0.25s），非常驻
+const _hoverInfo = createHoverInfoState();
+let _hoverInfoRect = null, _hoverInfoPollAt = 0, _hoverInfoClicked = false;
+function updateHoverInfo(t) {
+  if (!IS_MAIN || !bridge.isDesktop() || !S.cfg) return;
+  const enabled = bridge.info && bridge.info.platform === 'windows' && S.cfg.pet.hover_info !== 0;
+  const blocked = !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys);
+  if (!enabled || blocked || _hoverInfoClicked || (!S.hoverInside && !_hoverInfo.open)) {
+    const act = stepHoverInfo(_hoverInfo, { t, inside: !!S.hoverInside, x: 0, y: 0, enabled, blocked, clicked: _hoverInfoClicked, overInfo: false, threshold: S.cfg.pet.hover_info_secs });
+    _hoverInfoClicked = false;
+    if (act === 'close') { _hoverInfoRect = null; bridge.sysinfoClose(); }
+    return;
+  }
+  if (t - _hoverInfoPollAt < 0.25) return;
+  _hoverInfoPollAt = t;
+  bridge.cursorPos().then(cur => {
+    if (!cur) return;
+    const r = _hoverInfoRect;
+    const overInfo = !!(r && cur[0] >= r.x && cur[0] <= r.x + r.w && cur[1] >= r.y && cur[1] <= r.y + r.h);
+    const act = stepHoverInfo(_hoverInfo, {
+      t: now(), inside: !!S.hoverInside, x: cur[0], y: cur[1], enabled: true,
+      blocked: !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys),
+      clicked: false, overInfo, threshold: S.cfg.pet.hover_info_secs,
+    });
+    if (act === 'open') {
+      bridge.sysinfoOpen(stashAnchorRect()).then(rect => { _hoverInfoRect = rect; });
+    } else if (act === 'close') {
+      _hoverInfoRect = null; bridge.sysinfoClose();
+    }
+  }).catch(() => {});
 }
 // 圆环图标启动预取：fx 窗关后会被销毁、其 JS 缓存不存活，图标缓存放 Rust 侧；
 // 启动空闲时逐个限流预取（不阻塞启动），第一次长按即命中缓存。失败走矢量兜底。
@@ -744,7 +776,7 @@ export function bindEvents() {
   // 两套都绑，用拖拽状态去重：谁先真正进入拖拽谁生效，另一条路自动跳过。
   // 注意不能用时间戳去重 —— 实测会收到 button=-1 的 pointerdown，
   // 它在 onPointerDown 里被判成非左键直接返回，却把时间戳刷新了，兜底也被跳过。
-  const ptrDown = e => { onPointerDown(e); };
+  const ptrDown = e => { if (_hoverInfo.open) _hoverInfoClicked = true; onPointerDown(e); };
   const mouseDown = e => { if (!S.dragging) onPointerDown(e); };
   const ptrMove = e => { onPointerMove(e); };
   const mouseMove = e => { if (S.dragging) onPointerMove(e); };
@@ -903,6 +935,9 @@ export function bindEvents() {
   bridge.on('shot-hotkey', () => {
     if (IS_MAIN && S.cfg && S.cfg.pet && S.cfg.pet.shot_enabled) bridge.startShot();
   });
+  // 截图/电源互动：Rust 统一发事件（快捷键/立即截图/圆环入口都走 start_shot）
+  bridge.on('shot-react', p => { if (IS_MAIN) onShotReact(p); });
+  bridge.on('power-state', p => { if (IS_MAIN) onPowerState(p); });
   bridge.on('stash-hotkey', () => {
     if (IS_MAIN && S.cfg && stashEntryAction('hotkey', S.cfg.pet) === 'open-stash') {
       bridge.stashToggleDrawer(stashAnchorRect());
@@ -1593,7 +1628,7 @@ export function tickInner(tIn) {
     && Number.isFinite(engine.dwellUntil) && engine.dwellUntil < 1e8) {
     engine.dwellUntil += tickDt;
   }
-  if (!busy && !interactPaused && t >= engine.dwellUntil && !S.musicOn) {
+  if (!busy && !interactPaused && t >= engine.dwellUntil && !S.musicOn && !(S.react && S.react.active)) {
     if (S.typingActive && typingAct && engine.act === typingAct && t < S.typingUntil) engine.dwellUntil = S.typingUntil + 0.1;
     else if (S.shyActive && hoverAct && engine.act === hoverAct && t < S.shyUntil) engine.dwellUntil = S.shyUntil + 0.1;
     else engine.setAction(pickUserLoopAction(), t, {});
@@ -1603,7 +1638,7 @@ export function tickInner(tIn) {
 
   // 打字姿态守护：按键窗口内若动作未切过去或被其它状态打断后恢复，立刻切回打字；超时退出
   if (t < S.typingUntil && !S.reloading && !S.hidden && !S.phys && !S.remind && !S.dragging && !S.show && !S.peek
-    && !S.hoverPreview && typingAct && engine.hasAction(typingAct)) {
+    && !S.hoverPreview && !(S.react && S.react.active) && typingAct && engine.hasAction(typingAct)) {
     S.typingActive = true;
     if (engine.act !== typingAct && !engine.blend && !throwGuardActive(t)) {
       S.shyActive = false;
@@ -1636,7 +1671,7 @@ export function tickInner(tIn) {
   // 听歌守护：电脑在出声却没在听歌动作（状态被拖拽/提醒/打字/预览切走后没恢复）
   // → 重新戴上耳机；出声停止超过阈值再摘掉
   if (S.cfg.pet.music && !S.reloading && !S.hidden && !S.dragging && !S.remind && !S.phys && !S.show
-    && !S.hoverPreview && musicAct && engine.hasAction(musicAct)) {
+    && !S.hoverPreview && !(S.react && S.react.active) && musicAct && engine.hasAction(musicAct)) {
     const loud = t - S.musicLoudLast < MUSIC_STOP;
     if (loud) {
       if (!S.musicOn) {
@@ -1654,6 +1689,9 @@ export function tickInner(tIn) {
       stopMusic(t);
     }
   }
+
+  // 截图/电源互动守护：保持期切绑定动作、到期切回
+  updateReact(t, busy);
 
   // 吸附边缘偷看：固定待机动作、眨眼更频繁、朝光标歪头
   updatePeek(t);
@@ -1680,6 +1718,7 @@ export function tickInner(tIn) {
     }
   }
 
+  updateHoverInfo(t);
   // 圆环菜单打开期间独立轮询光标与左键状态（拖拽轮询可能因指针捕获丢失而停摆）
   if (S.ring && !S.ringResolving && t - (S.ringPollAt || 0) > 0.05) {
     S.ringPollAt = t;
@@ -1712,10 +1751,28 @@ export function tickInner(tIn) {
     }
   }
   if (S.holdStartAt) {
+    const _ia = S.cfg && S.cfg.pet && S.cfg.pet.interact;
+    const _headHold = interactHeadPress() ? headHoldAction({
+      desktop: bridge.isDesktop(),
+      interactEnabled: !!(_ia && _ia.enabled !== 0),
+      pressEnabled: !!(_ia && _ia.press !== 0),
+    }) : null;
     // 头部按压互动进行中取消圆环计时，避免与按压冲突
-    if (interactHeadPress() && S.cfg && S.cfg.pet && S.cfg.pet.interact
-      && S.cfg.pet.interact.enabled !== 0 && S.cfg.pet.interact.press !== 0) {
+    if (_headHold === 'press') {
       cancelHold();
+    } else if (_headHold === 'open-panel') {
+      // 互动关：长按脑袋调出设置（与长按身体圆环中心同入口，stash7）；安卓不变
+      if (!S._ringTried && t - S.holdStartAt >= RING_DELAY
+        && !(S.dragGrab && S.dragGrab.moved)) {
+        S._ringTried = true;
+        const grab = S.dragGrab;
+        cancelHold();
+        if (grab && !grab.moved && Number.isFinite(grab.startX) && Number.isFinite(grab.startY)) {
+          moveWindow(grab.startX, grab.startY);
+        }
+        abortDrag();
+        bridge.openPanel('look');
+      }
     } else {
       const el = t - S.holdStartAt;
       // 桌面端：按住身体 0.35 秒且没怎么移动 → 展开圆环快捷菜单（已取消桌面 3 秒长按打开设置）
@@ -1747,6 +1804,9 @@ export function tickInner(tIn) {
   // 特效触发状态同步（隐藏/全屏自动隐藏时 render 不跑，特效随之抑制）
   engine.fxState = {
     typing: !!S.typingActive, music: !!S.musicOn, remind: !!S.remind,
+    shot: !!(S.react && S.react.active && S.react.kind === 'shot'),
+    power: !!(S.react && S.react.active && (S.react.kind === 'power' || S.react.kind === 'unplug')),
+    lowbatt: !!(S.react && S.react.active && S.react.kind === 'lowbatt'),
     doze: engine.act === 'doze' || engine.act === 'sleep' || engine.act === 'sleepy',
   };
   // 互动页全局特效开关同步（面板保存即时生效；助手 trigger 仍管每个选区时机）

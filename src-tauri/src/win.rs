@@ -174,6 +174,9 @@ extern "system" {
         dw_flags: u32,
     ) -> isize;
     fn UnhookWinEvent(hook: isize) -> i32;
+    fn LockWorkStation() -> i32;
+    fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
 }
 
 #[link(name = "dwmapi")]
@@ -236,6 +239,7 @@ extern "system" {
         info_size: u32,
         flags: u32,
     ) -> usize;
+    fn SHEmptyRecycleBinW(hwnd: isize, root: *const u16, flags: u32) -> i32;
     fn SHChangeNotify(
         w_event_id: i32,
         u_flags: u32,
@@ -691,6 +695,24 @@ static PET_HWNDS: OnceLock<std::sync::Mutex<Vec<isize>>> = OnceLock::new();
 static FX_HWND: AtomicIsize = AtomicIsize::new(0);
 static SOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHOT_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 钉图/暂存抽屉/系统信息窗等辅助置顶窗：桌宠守护抬升后必须把它们重新抬回桌宠之上，
+/// 否则守护一抬桌宠就把它们盖住（stash5 Z 序审计 P1）。
+static AUX_TOPMOST: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+pub fn register_aux_topmost(hwnd: isize) {
+    if hwnd == 0 { return; }
+    if let Ok(mut v) = AUX_TOPMOST.lock() {
+        v.retain(|&h| h != hwnd && unsafe { IsWindow(h) } != 0);
+        v.push(hwnd);
+    }
+}
+fn relift_aux_topmost() {
+    let list: Vec<isize> = AUX_TOPMOST.lock().map(|v| v.clone()).unwrap_or_default();
+    for h in list {
+        if h != 0 && unsafe { IsWindow(h) } != 0 && unsafe { IsWindowVisible(h) } != 0 {
+            sync_window_topmost(h);
+        }
+    }
+}
 static TASKBAR_GUARD: AtomicBool = AtomicBool::new(true);
 static TASKBAR_RECHECK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PIN_TOPMOST: AtomicBool = AtomicBool::new(false);
@@ -1289,6 +1311,34 @@ pub fn bring_window_to_front(hwnd: isize) {
     }
 }
 
+/// 前台是开始菜单/搜索/任务栏预览等系统浮层时，延迟重申不得抢盖（让位规则不变）
+pub fn foreground_is_system_overlay() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 { return false; }
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(fg, buf.as_mut_ptr(), 256);
+        if n <= 0 { return false; }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        matches!(cls.as_str(),
+            "Windows.UI.Core.CoreWindow" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow"
+            | "NotifyIconOverflowWindow" | "TaskListThumbnailWnd")
+    }
+}
+pub fn foreground_hwnd() -> isize { unsafe { GetForegroundWindow() } }
+
+/// 抽屉/信息窗保持 TOPMOST 的前台重申（不撤回 NOTOPMOST，与面板不同）
+pub fn bring_topmost_to_front(hwnd: isize) {
+    if hwnd == 0 { return; }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
+    unsafe {
+        if IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); }
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn set_fx_hwnd(hwnd: isize) {
     FX_HWND.store(hwnd, Ordering::Relaxed);
 }
@@ -1299,6 +1349,16 @@ pub fn set_sock_hwnd(hwnd: isize) {
 
 pub fn set_shot_hwnd(hwnd: isize) {
     SHOT_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+/// 延迟重申专用：只抬 TOPMOST 层级，不带 SHOWWINDOW，绝不复活已隐藏窗口。
+pub fn reassert_topmost_no_show(hwnd: isize) {
+    if hwnd == 0 { return; }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetForegroundWindow(hwnd);
+    }
 }
 
 pub fn bring_topmost_no_activate(hwnd: isize) {
@@ -1429,6 +1489,7 @@ fn place_just_above(pet_hwnd: isize, target_hwnd: isize) -> bool {
                 sync_window_topmost(overlay);
             }
         }
+        relift_aux_topmost();
     }
     true
 }
@@ -1613,6 +1674,7 @@ fn raise_normal_layer(pet_hwnd: isize, insert_after: isize, has_topmost: bool) {
                 sync_window_topmost(overlay);
             }
         }
+        relift_aux_topmost();
     }
 }
 
@@ -1830,6 +1892,7 @@ fn raise_topmost_pair_ex(pet_hwnd: isize, throttle_ms: u64, reassert: bool) {
                 sync_window_topmost(overlay);
             }
         }
+        relift_aux_topmost();
     }
 }
 
@@ -2378,7 +2441,7 @@ pub fn start_clipboard_listener(app: AppHandle) {
                                         }
                                     }
                                 }
-                                if text.chars().count() <= 500 {
+                                if text.chars().count() <= 500 && !crate::stash::is_suppressed(&text) {
                                     if let Some(pet) = app.get_webview_window("pet") {
                                         let _ = pet.emit("clip", serde_json::json!({ "text": text }));
                                     }
@@ -3059,4 +3122,435 @@ fn install_webview2() -> bool {
     let st = std::process::Command::new(&path).arg("/install").status();
     let _ = std::fs::remove_file(&path);
     matches!(st, Ok(s) if s.success())
+}
+
+// ---------- 圆环系统命令（白名单分发） ----------
+// 只接受预设枚举 id 或单个 .exe/.com 路径，绝不经 shell、无参数拼接。
+pub fn validate_custom_command_path(path: &str) -> Result<String, String> {
+    let p = path.trim();
+    if p.is_empty() || p.chars().count() > 1024 { return Err("自定义程序路径无效".into()); }
+    if p.chars().any(|c| "&|;`$><^%\"'\r\n\0".contains(c)) {
+        return Err("自定义程序路径含不允许的字符".into());
+    }
+    let lower = p.to_ascii_lowercase();
+    if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("file:")
+        || p.starts_with("\\\\") || p.starts_with("//") {
+        return Err("只允许本地可执行文件".into());
+    }
+    if !(lower.ends_with(".exe") || lower.ends_with(".com")) {
+        return Err("只允许 .exe / .com 程序（不支持脚本）".into());
+    }
+    if !std::path::Path::new(p).is_file() { return Err("找不到这个程序".into()); }
+    Ok(p.to_string())
+}
+
+fn spawn_fixed(program: &str, args: &[&str]) -> Result<(), String> {
+    std::process::Command::new(program).args(args).spawn()
+        .map(|_| ()).map_err(|e| format!("执行失败：{e}"))
+}
+
+fn find_ssms() -> Option<String> {
+    // 常见安装位置扫描（版本目录名不定），找不到再靠 PATH 的 ssms
+    for base in [r"C:\Program Files (x86)\Microsoft SQL Server Management Studio",
+                 r"C:\Program Files\Microsoft SQL Server Management Studio"] {
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for e in rd.flatten() {
+                let cand = e.path().join(r"Common7\IDE\Ssms.exe");
+                if cand.is_file() { return Some(cand.to_string_lossy().into_owned()); }
+            }
+        }
+        let direct = format!(r"{base}\Common7\IDE\Ssms.exe");
+        if std::path::Path::new(&direct).is_file() { return Some(direct); }
+    }
+    None
+}
+
+pub fn ring_system_command(cmd: &str, path: &str) -> Result<(), String> {
+    match cmd {
+        "lock" => {
+            if unsafe { LockWorkStation() } == 0 { Err("锁屏失败".into()) } else { Ok(()) }
+        }
+        "display_off" => {
+            // WM_SYSCOMMAND(0x0112) + SC_MONITORPOWER(0xF170) + 2=关
+            unsafe { SendMessageW(0xffff, 0x0112, 0xF170, 2) };
+            Ok(())
+        }
+        "mute" => {
+            const VK_VOLUME_MUTE: u8 = 0xAD;
+            unsafe {
+                keybd_event(VK_VOLUME_MUTE, 0, 0, 0);
+                keybd_event(VK_VOLUME_MUTE, 0, 2, 0); // KEYEVENTF_KEYUP
+            }
+            Ok(())
+        }
+        "empty_recycle" => {
+            // SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND = 0x7
+            let hr = unsafe { SHEmptyRecycleBinW(0, std::ptr::null(), 0x7) };
+            if hr < 0 { Err("清空回收站失败".into()) } else { Ok(()) }
+        }
+        "ssms" => match find_ssms() {
+            Some(p) => spawn_fixed(&p, &[]),
+            None => spawn_fixed("ssms", &[]).map_err(|_| "没找到 SSMS，请确认已安装".to_string()),
+        },
+        "event_viewer" => spawn_fixed("mmc.exe", &["eventvwr.msc"]),
+        "custom" => {
+            let p = validate_custom_command_path(path)?;
+            spawn_fixed(&p, &[])
+        }
+        _ => Err("未知系统命令".into()),
+    }
+}
+
+// ---------- 悬停系统信息采样（仅窗口显示期间被调用，无常驻轮询） ----------
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileTime { lo: u32, hi: u32 }
+impl FileTime { fn v(&self) -> u64 { ((self.hi as u64) << 32) | self.lo as u64 } }
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    length: u32, memory_load: u32, total_phys: u64, avail_phys: u64,
+    total_page_file: u64, avail_page_file: u64, total_virtual: u64,
+    avail_virtual: u64, avail_extended_virtual: u64,
+}
+#[repr(C)]
+#[derive(Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8, battery_flag: u8, battery_life_percent: u8,
+    system_status_flag: u8, battery_life_time: u32, battery_full_life_time: u32,
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(dir: *const u16, free_avail: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    fn GetTickCount64() -> u64;
+    fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+}
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetIfTable(table: *mut u8, size: *mut u32, sort: i32) -> u32;
+}
+
+static SYSINFO_PREV: std::sync::Mutex<Option<(u64, u64, u64, u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn net_octets() -> Option<(u64, u64)> {
+    // MIB_IFTABLE: dwNumEntries + MIB_IFROW[dwIndex, wszName[256]u16, dwType, dwMtu,
+    // dwSpeed, dwPhysAddrLen, bPhysAddr[8], dwAdminStatus, dwOperStatus, dwLastChange,
+    // dwInOctets, dwInUcastPkts, dwInNUcastPkts, dwInDiscards, dwInErrors, dwInUnknownProtos,
+    // dwOutOctets, ...]；只累加 operStatus=1(connected) 且 type!=24(loopback)
+    unsafe {
+        let mut size: u32 = 0;
+        GetIfTable(std::ptr::null_mut(), &mut size, 0);
+        if size == 0 || size > 4 * 1024 * 1024 { return None; }
+        let mut buf = vec![0u8; size as usize];
+        if GetIfTable(buf.as_mut_ptr(), &mut size, 0) != 0 { return None; }
+        let n = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+        const ROW: usize = 860; // sizeof(MIB_IFROW)
+        let (mut inn, mut out) = (0u64, 0u64);
+        for i in 0..n {
+            let off = 4 + i * ROW;
+            if off + ROW > buf.len() { break; }
+            let rd = |o: usize| u32::from_ne_bytes(buf[off + o..off + o + 4].try_into().unwrap()) as u64;
+            let if_type = rd(516);
+            let oper = rd(544);
+            if oper != 1 || if_type == 24 { continue; }
+            inn += rd(552);   // dwInOctets
+            out += rd(576);   // dwOutOctets
+        }
+        Some((inn, out))
+    }
+}
+
+pub fn sysinfo_sample() -> serde_json::Value {
+    let now = std::time::Instant::now();
+    // CPU：GetSystemTimes 两次差分（首次无基准返回 null，前端显示 --）
+    let (mut idle, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default());
+    let cpu_ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+    let (idle_v, total_v) = (idle.v(), kernel.v() + user.v());
+    let (net_in, net_out) = net_octets().unwrap_or((0, 0));
+    let (mut cpu_pct, mut net_down, mut net_up) = (None, None, None);
+    if let Ok(mut prev) = SYSINFO_PREV.lock() {
+        if let Some((p_idle, p_total, p_in, p_out, p_at)) = *prev {
+            let dt = now.duration_since(p_at).as_secs_f64();
+            if cpu_ok && total_v > p_total {
+                let busy = 1.0 - (idle_v - p_idle) as f64 / (total_v - p_total) as f64;
+                cpu_pct = Some((busy * 100.0).clamp(0.0, 100.0));
+            }
+            if dt > 0.2 {
+                if net_in >= p_in { net_down = Some((net_in - p_in) as f64 / dt); }
+                if net_out >= p_out { net_up = Some((net_out - p_out) as f64 / dt); }
+            }
+        }
+        *prev = Some((idle_v, total_v, net_in, net_out, now));
+    }
+    // 内存
+    let mut mem = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };
+    let mem_ok = unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.total_phys > 0;
+    // 硬盘：固定盘（DRIVE_FIXED=3）
+    let mut disks = Vec::new();
+    let drives = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if drives & (1 << i) == 0 { continue; }
+        let letter = (b'A' + i as u8) as char;
+        let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 { continue; }
+        let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free_avail, &mut total, &mut total_free) } != 0 && total > 0 {
+            disks.push(serde_json::json!({ "name": format!("{letter}:"), "free": free_avail, "total": total }));
+        }
+    }
+    // 电池：present/ac/charging 分开报（接通电源 != 充电中，满电接通未充电）
+    let pwr = power_state();
+    let battery_pct = pwr.get("pct").cloned().unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "cpu_pct": cpu_pct,
+        "mem_pct": if mem_ok { Some(mem.memory_load as f64) } else { None },
+        "mem_used": if mem_ok { Some(mem.total_phys - mem.avail_phys) } else { None },
+        "mem_total": if mem_ok { Some(mem.total_phys) } else { None },
+        "net_down": net_down, "net_up": net_up,
+        "disks": disks,
+        "uptime_secs": unsafe { GetTickCount64() } / 1000,
+        "battery_pct": battery_pct,
+        "battery_present": pwr.get("present").cloned().unwrap_or(serde_json::json!(false)),
+        "battery_ac": pwr.get("ac").cloned().unwrap_or(serde_json::json!(false)),
+        "battery_charging": pwr.get("charging").cloned().unwrap_or(serde_json::json!(false)),
+    })
+}
+
+/// 电源状态（stash8）：present=有电池，ac=接通电源，charging=正在充电
+/// （battery_flag bit3），pct=电量%。台式机 present=false、ac=true，不报错。
+pub fn power_state() -> serde_json::Value {
+    let mut pwr = SystemPowerStatus::default();
+    if unsafe { GetSystemPowerStatus(&mut pwr) } == 0 {
+        return serde_json::json!({ "present": false, "ac": false, "charging": false, "pct": null });
+    }
+    let present = pwr.battery_flag != 128;
+    serde_json::json!({
+        "present": present,
+        "ac": pwr.ac_line_status == 1,
+        "charging": present && (pwr.battery_flag & 8) != 0,
+        "pct": if present && pwr.battery_life_percent != 255 {
+            serde_json::json!(pwr.battery_life_percent as f64)
+        } else { serde_json::Value::Null },
+    })
+}
+
+// ---------- 暂存拖出（stash9）：OLE DoDragDrop + CF_HDROP 真实文件列表 ----------
+// 手写 COM vtable（IDataObject 只供 CF_HDROP、IDropSource 标准三态），不引新依赖。
+// 必须在鼠标左键仍按下时调用；DoDragDrop 自带消息泵，阻塞到放下/取消。
+mod drag_out {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Guid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
+    const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    const IID_IDATAOBJECT: Guid = Guid { d1: 0x0000_010e, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    const IID_IDROPSOURCE: Guid = Guid { d1: 0x0000_0121, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    const S_OK: i32 = 0;
+    const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+    const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+    const DV_E_FORMATETC: i32 = 0x8004_0064u32 as i32;
+    const DRAGDROP_S_DROP: i32 = 0x0004_0100;
+    const DRAGDROP_S_CANCEL: i32 = 0x0004_0101;
+    const CF_HDROP: u16 = 15;
+    const TYMED_HGLOBAL: u32 = 1;
+    const DVASPECT_CONTENT: u32 = 1;
+    const DROPEFFECT_COPY: u32 = 1;
+    const MK_LBUTTON: u32 = 0x0001;
+
+    #[repr(C)]
+    struct FormatEtc { cf_format: u16, ptd: *mut c_void, dw_aspect: u32, lindex: i32, tymed: u32 }
+    #[repr(C)]
+    struct StgMedium { tymed: u32, h_global: isize, p_unk_for_release: *mut c_void }
+    #[repr(C)]
+    struct DropFiles { p_files: u32, pt_x: i32, pt_y: i32, f_nc: i32, f_wide: i32 }
+
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type RefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    #[repr(C)]
+    struct DataObjectVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: RefFn,
+        release: RefFn,
+        get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut StgMedium) -> i32,
+        get_data_here: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut StgMedium) -> i32,
+        query_get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc) -> i32,
+        get_canonical: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut FormatEtc) -> i32,
+        set_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *const StgMedium, i32) -> i32,
+        enum_format_etc: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
+        d_advise: unsafe extern "system" fn(*mut c_void, *const FormatEtc, u32, *mut c_void, *mut u32) -> i32,
+        d_unadvise: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+        enum_d_advise: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+    #[repr(C)]
+    struct DataObject {
+        vtbl: *const DataObjectVtbl,
+        refs: AtomicU32,
+        paths: Vec<Vec<u16>>, // 每条绝对路径 UTF-16（不含结尾 0）
+    }
+    #[repr(C)]
+    struct DropSourceVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: RefFn,
+        release: RefFn,
+        query_continue_drag: unsafe extern "system" fn(*mut c_void, i32, u32) -> i32,
+        give_feedback: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    }
+    #[repr(C)]
+    struct DropSource { vtbl: *const DropSourceVtbl, refs: AtomicU32 }
+
+    extern "system" {
+        fn OleInitialize(pv: *mut c_void) -> i32;
+        fn OleUninitialize();
+        fn DoDragDrop(data: *mut c_void, src: *mut c_void, ok_effects: u32, effect: *mut u32) -> i32;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+        fn GlobalLock(h: isize) -> *mut c_void;
+        fn GlobalUnlock(h: isize) -> i32;
+        fn GlobalFree(h: isize) -> isize;
+    }
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+
+    unsafe fn qi<T>(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void, own: Guid) -> i32 {
+        if out.is_null() || iid.is_null() { return E_NOINTERFACE; }
+        if *iid == IID_IUNKNOWN || *iid == own {
+            // AddRef：refs 在 vtbl 指针之后（两结构体同布局）
+            let refs = &*((this as *const u8).add(std::mem::size_of::<usize>()) as *const AtomicU32);
+            refs.fetch_add(1, Ordering::SeqCst);
+            *out = this;
+            let _ = std::marker::PhantomData::<T>;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let refs = &*((this as *const u8).add(std::mem::size_of::<usize>()) as *const AtomicU32);
+        refs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    unsafe extern "system" fn release_data(this: *mut c_void) -> u32 {
+        let obj = this as *mut DataObject;
+        let n = (*obj).refs.fetch_sub(1, Ordering::SeqCst) - 1;
+        if n == 0 { drop(Box::from_raw(obj)); }
+        n
+    }
+    unsafe extern "system" fn release_src(this: *mut c_void) -> u32 {
+        let obj = this as *mut DropSource;
+        let n = (*obj).refs.fetch_sub(1, Ordering::SeqCst) - 1;
+        if n == 0 { drop(Box::from_raw(obj)); }
+        n
+    }
+    unsafe extern "system" fn data_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+        qi::<DataObject>(this, iid, out, IID_IDATAOBJECT)
+    }
+    unsafe extern "system" fn src_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+        qi::<DropSource>(this, iid, out, IID_IDROPSOURCE)
+    }
+    unsafe fn is_hdrop(fmt: *const FormatEtc) -> bool {
+        !fmt.is_null() && (*fmt).cf_format == CF_HDROP
+            && ((*fmt).dw_aspect == DVASPECT_CONTENT || (*fmt).dw_aspect == 0)
+            && ((*fmt).tymed & TYMED_HGLOBAL) != 0
+    }
+    unsafe extern "system" fn get_data(this: *mut c_void, fmt: *const FormatEtc, medium: *mut StgMedium) -> i32 {
+        if medium.is_null() || !is_hdrop(fmt) { return DV_E_FORMATETC; }
+        let obj = &*(this as *const DataObject);
+        // DROPFILES 头 + 路径双 0 结尾 UTF-16 串
+        let mut total = std::mem::size_of::<DropFiles>() + 2; // 末尾空串的 0
+        for p in &obj.paths { total += (p.len() + 1) * 2; }
+        let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+        if h == 0 { return 0x8007_000Eu32 as i32; } // E_OUTOFMEMORY
+        let ptr = GlobalLock(h) as *mut u8;
+        if ptr.is_null() { GlobalFree(h); return 0x8007_000Eu32 as i32; }
+        let head = ptr as *mut DropFiles;
+        (*head).p_files = std::mem::size_of::<DropFiles>() as u32;
+        (*head).f_wide = 1;
+        let mut dst = ptr.add(std::mem::size_of::<DropFiles>()) as *mut u16;
+        for p in &obj.paths {
+            std::ptr::copy_nonoverlapping(p.as_ptr(), dst, p.len());
+            dst = dst.add(p.len());
+            *dst = 0;
+            dst = dst.add(1);
+        }
+        *dst = 0;
+        GlobalUnlock(h);
+        *medium = StgMedium { tymed: TYMED_HGLOBAL, h_global: h, p_unk_for_release: std::ptr::null_mut() };
+        S_OK
+    }
+    unsafe extern "system" fn query_get_data(_this: *mut c_void, fmt: *const FormatEtc) -> i32 {
+        if is_hdrop(fmt) { S_OK } else { DV_E_FORMATETC }
+    }
+    unsafe extern "system" fn not_impl3(_a: *mut c_void, _b: *const FormatEtc, _c: *mut StgMedium) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn canonical(_a: *mut c_void, _b: *const FormatEtc, out: *mut FormatEtc) -> i32 {
+        if !out.is_null() { (*out).ptd = std::ptr::null_mut(); }
+        E_NOTIMPL
+    }
+    unsafe extern "system" fn set_data(_a: *mut c_void, _b: *const FormatEtc, _c: *const StgMedium, _d: i32) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn enum_fmt(_a: *mut c_void, _dir: u32, out: *mut *mut c_void) -> i32 {
+        if !out.is_null() { *out = std::ptr::null_mut(); }
+        E_NOTIMPL
+    }
+    unsafe extern "system" fn d_advise(_a: *mut c_void, _b: *const FormatEtc, _c: u32, _d: *mut c_void, _e: *mut u32) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn d_unadvise(_a: *mut c_void, _b: u32) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn enum_advise(_a: *mut c_void, out: *mut *mut c_void) -> i32 {
+        if !out.is_null() { *out = std::ptr::null_mut(); }
+        E_NOTIMPL
+    }
+    unsafe extern "system" fn query_continue(_a: *mut c_void, escape: i32, keys: u32) -> i32 {
+        if escape != 0 { return DRAGDROP_S_CANCEL; }
+        if keys & MK_LBUTTON == 0 { return DRAGDROP_S_DROP; }
+        S_OK
+    }
+    unsafe extern "system" fn give_feedback(_a: *mut c_void, _effect: u32) -> i32 {
+        0x0004_0102 // DRAGDROP_S_USEDEFAULTCURSORS
+    }
+
+    static DATA_VTBL: DataObjectVtbl = DataObjectVtbl {
+        query_interface: data_qi, add_ref, release: release_data,
+        get_data, get_data_here: not_impl3, query_get_data,
+        get_canonical: canonical, set_data, enum_format_etc: enum_fmt,
+        d_advise, d_unadvise, enum_d_advise: enum_advise,
+    };
+    static SRC_VTBL: DropSourceVtbl = DropSourceVtbl {
+        query_interface: src_qi, add_ref, release: release_src,
+        query_continue_drag: query_continue, give_feedback,
+    };
+
+    /// 同步执行一次文件拖放；返回 Ok(true)=已放下，Ok(false)=取消/未放下。
+    pub fn drag_out_files(paths: &[PathBuf]) -> Result<bool, String> {
+        if paths.is_empty() { return Err("没有可拖出的文件".into()); }
+        let wide: Vec<Vec<u16>> = paths.iter()
+            .map(|p| p.to_string_lossy().encode_utf16().collect()).collect();
+        unsafe {
+            let hr = OleInitialize(std::ptr::null_mut());
+            // S_OK(0)/S_FALSE(1) 都算已初始化；负数失败
+            if hr < 0 { return Err(format!("OLE 初始化失败 {hr:#x}")); }
+            let data = Box::into_raw(Box::new(DataObject {
+                vtbl: &DATA_VTBL, refs: AtomicU32::new(1), paths: wide,
+            })) as *mut c_void;
+            let src = Box::into_raw(Box::new(DropSource {
+                vtbl: &SRC_VTBL, refs: AtomicU32::new(1),
+            })) as *mut c_void;
+            let mut effect: u32 = 0;
+            let hr = DoDragDrop(data, src, DROPEFFECT_COPY, &mut effect);
+            release_data(data);
+            release_src(src);
+            OleUninitialize();
+            if hr == DRAGDROP_S_DROP { Ok(true) }
+            else if hr == DRAGDROP_S_CANCEL || hr >= 0 { Ok(false) }
+            else { Err(format!("拖放失败 {hr:#x}")) }
+        }
+    }
+}
+
+pub fn drag_out_files(paths: &[PathBuf]) -> Result<bool, String> {
+    drag_out::drag_out_files(paths)
 }

@@ -146,6 +146,23 @@ fn touch_existing(idx: &mut StashIndex, hash: &str) -> bool {
     }
 }
 
+/// 密码本复制抑制：登记过的文本哈希不入暂存箱（防密码回流明文箱），10 分钟过期。
+static SUPPRESS: OnceLock<Mutex<Vec<(String, i64)>>> = OnceLock::new();
+pub fn suppress_text(text: &str) {
+    let hash = hash_bytes(&[b"text:", text.trim().as_bytes()]);
+    let m = SUPPRESS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut v) = m.lock() {
+        let now = now_ms();
+        v.retain(|(_, t)| now - t < 600_000);
+        v.push((hash, now));
+    }
+}
+pub fn is_suppressed(text: &str) -> bool {
+    let hash = hash_bytes(&[b"text:", text.trim().as_bytes()]);
+    let m = SUPPRESS.get_or_init(|| Mutex::new(Vec::new()));
+    m.lock().map(|v| v.iter().any(|(h, _)| h == &hash)).unwrap_or(false)
+}
+
 pub fn add_text(
     cfg_path: &Path,
     raw: &str,
@@ -158,6 +175,9 @@ pub fn add_text(
         return Ok(AddResult::Existing);
     }
     let hash = hash_bytes(&[b"text:", text.as_bytes()]);
+    if source == "clipboard" && is_suppressed(&text) {
+        return Ok(AddResult::Existing);
+    }
     let _g = lock();
     let dir = stash_dir(cfg_path);
     let mut idx = load_index(&dir);
@@ -260,7 +280,7 @@ pub fn add_image_rgba(
     Ok(AddResult::New(item))
 }
 
-/// 拖入图片文件：png/jpg/bmp 解码后统一存 PNG（复制回剪贴板走 RGBA）。
+/// 拖入图片文件：png/jpg/bmp/gif 解码后统一存 PNG（gif 取首帧；复制回剪贴板走 RGBA）。
 pub fn add_image_file(
     cfg_path: &Path,
     path: &Path,
@@ -272,8 +292,8 @@ pub fn add_image_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if !["png", "jpg", "jpeg", "bmp"].contains(&ext.as_str()) {
-        return Err(format!("不支持的图片格式 .{ext}（支持 png/jpg/bmp）"));
+    if !["png", "jpg", "jpeg", "bmp", "gif"].contains(&ext.as_str()) {
+        return Err(format!("不支持的图片格式 .{ext}（支持 png/jpg/bmp/gif）"));
     }
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > 32 * 1024 * 1024 {
@@ -414,4 +434,49 @@ pub fn apply_limits(cfg_path: &Path, text_max: u64, image_max: u64) {
 static SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// 拖出文件清单（stash9）：图片给 stash 目录内原文件真实路径；文字拼一个临时 txt
+/// （stash/dragout/，多条以空行分隔）与图片一起按 CF_HDROP 文件列表拖出。
+/// 只读条目、不删除不改索引；id 不存在/文件缺失的跳过，全空报错。
+pub fn drag_out_files(cfg_path: &Path, ids: &[String]) -> Result<Vec<PathBuf>, String> {
+    let _g = lock();
+    let dir = stash_dir(cfg_path);
+    let idx = load_index(&dir);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    for id in ids {
+        let Some(it) = idx.items.iter().find(|it| &it.id == id) else { continue };
+        if it.kind == "image" {
+            // 只认 stash 目录内纯文件名，防索引被篡改后拖出外部文件
+            if !it.file.is_empty()
+                && Path::new(&it.file).file_name().map(|n| n == it.file.as_str()).unwrap_or(false)
+            {
+                let p = dir.join(&it.file);
+                if p.is_file() { files.push(p); }
+            }
+        } else if !it.text.is_empty() {
+            texts.push(it.text.clone());
+        }
+    }
+    if !texts.is_empty() {
+        let out_dir = dir.join("dragout");
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        // 旧临时 txt 只保留最近 20 个，防无限堆积
+        if let Ok(rd) = std::fs::read_dir(&out_dir) {
+            let mut old: Vec<PathBuf> = rd.flatten().map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e == "txt").unwrap_or(false)).collect();
+            old.sort();
+            while old.len() >= 20 {
+                let _ = std::fs::remove_file(old.remove(0));
+            }
+        }
+        let p = out_dir.join(format!("暂存文字-{}.txt", now_ms()));
+        std::fs::write(&p, texts.join("\n\n")).map_err(|e| e.to_string())?;
+        files.push(p);
+    }
+    if files.is_empty() {
+        return Err("没有可拖出的条目（可能已被删除）".into());
+    }
+    Ok(files)
 }

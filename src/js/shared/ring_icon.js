@@ -9,6 +9,7 @@ export function fallbackIconKind(kind, path) {
   const p = String(path == null ? '' : path).trim();
   if (k === 'add') return 'plus';
   if (k === 'stash') return 'box';
+  if (k === 'command') return 'gear';
   if (k === 'dir' || k === 'folder') return 'folder';
   if (k === 'url' || /^https?:\/\//i.test(p)) return 'globe';
   // .url 快捷方式文件本身是网址入口，兜底画地球比白纸好认
@@ -20,7 +21,7 @@ export function fallbackIconKind(kind, path) {
 export function shouldFetchPathIcon(kind, path) {
   const k = String(kind == null ? '' : kind).toLowerCase();
   const p = String(path == null ? '' : path).trim();
-  if (!p || k === 'add' || k === 'url') return false;
+  if (!p || k === 'add' || k === 'url' || k === 'stash') return false;
   if (/^https?:\/\//i.test(p)) return false;
   return true;
 }

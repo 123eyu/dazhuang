@@ -246,6 +246,26 @@ export const bridge = {
     }
   },
 
+  // 圆环系统命令：只传白名单枚举 id / 自定义 exe 路径，Rust 分发；返回 '' 成功、否则错误文案
+  async runRingCommand(cmd, path = '') {
+    if (!hasTauri) return '当前平台不支持系统命令';
+    try { await TAURI.core.invoke('run_ring_command', { cmd, path }); return ''; }
+    catch (e) { return String(e && e.message ? e.message : e); }
+  },
+
+  async sysinfoOpen(anchor) {
+    if (!hasTauri) return null;
+    try { return await TAURI.core.invoke('sysinfo_open', { anchor: anchor || null }); } catch (e) { return null; }
+  },
+  async sysinfoClose() {
+    if (!hasTauri) return;
+    try { await TAURI.core.invoke('sysinfo_close'); } catch (e) { /* 忽略 */ }
+  },
+  async sysinfoSample() {
+    if (!hasTauri) return null;
+    try { return await TAURI.core.invoke('sysinfo_sample'); } catch (e) { return null; }
+  },
+
   async pickPath(kind = 'file') {
     if (!hasTauri) return null;
     try { return await TAURI.core.invoke('pick_path', { kind }); } catch (e) { return null; }
@@ -328,6 +348,19 @@ export const bridge = {
     try { await TAURI.core.invoke('stash_copy', { id }); return true; } catch (e) { return false; }
   },
 
+  // 密码本（仅桌面；安卓隐藏入口，no-op）
+  async vaultStatus() { if (!hasTauri) return { exists: false, unlocked: false }; try { return await TAURI.core.invoke('vault_status'); } catch (e) { return { exists: false, unlocked: false }; } },
+  async vaultSetup(password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_setup', { password }); return ''; } catch (e) { return String(e); } },
+  async vaultUnlock(password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_unlock', { password }); return ''; } catch (e) { return String(e); } },
+  async vaultLock() { if (!hasTauri) return; try { await TAURI.core.invoke('vault_lock'); } catch (e) {} },
+  async vaultList() { if (!hasTauri) return null; try { return await TAURI.core.invoke('vault_list'); } catch (e) { return null; } },
+  async vaultSaveEntry(entry) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_save_entry', { entry }); return ''; } catch (e) { return String(e); } },
+  async vaultDelete(id) { if (!hasTauri) return false; try { await TAURI.core.invoke('vault_delete', { id }); return true; } catch (e) { return false; } },
+  async vaultCopy(id, field) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_copy', { id, field }); return ''; } catch (e) { return String(e); } },
+  async vaultChangePassword(oldPassword, newPassword) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_change_password', { oldPassword, newPassword }); return ''; } catch (e) { return String(e); } },
+  async vaultExport() { if (!hasTauri) return false; try { return await TAURI.core.invoke('vault_export'); } catch (e) { return false; } },
+  async vaultImport(password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_import', { password }); return ''; } catch (e) { return String(e); } },
+
   async stashDelete(id) {
     if (!hasTauri) return false;
     try { await TAURI.core.invoke('stash_delete', { id }); return true; } catch (e) { return false; }
@@ -382,6 +415,12 @@ export const bridge = {
   async stashCloseDrawer() {
     if (!hasTauri) return;
     try { await TAURI.core.invoke('stash_close_drawer'); } catch (e) { /* 忽略 */ }
+  },
+
+  // 拖出（stash9）：选中条目按文件列表拖放；返回 true=已放下，false=取消，抛错字符串=失败
+  async stashDragOut(ids) {
+    if (!hasTauri) return false;
+    return await TAURI.core.invoke('stash_drag_out', { ids });
   },
 
   async stashToggleDrawer(anchor) {

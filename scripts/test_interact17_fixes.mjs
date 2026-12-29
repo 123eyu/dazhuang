@@ -17,7 +17,7 @@ const pageInteract = read('src/js/panel/page_interact.js');
 ok(css.includes('.input.num-inline { width: 72px;'), '行内数值框统一 class');
 ok(store.includes('class="input num-inline" type="number" aria-label="桌宠大小数值"'), '大小数值框用 .input 同样式+aria-label');
 ok(!store.includes('style="width:62px'), '大小数值框无 inline 漂移样式');
-eq((pageInteract.match(/class="input num-inline" type="number"/g) || []).length, 4, '互动阈值三框+打字保持框同 class（stash4 挪入）');
+eq((pageInteract.match(/class="input num-inline" type="number"/g) || []).length, 7, '互动阈值三框+打字/截图/电源保持+低电量阈值框同 class（stash8）');
 ok(!pageInteract.includes('style="width:72px;text-align:right"'), '互动阈值无 inline 漂移样式');
 // 全面板所有 number 输入都带 .input（与动作间隔 g-switch-min 同源样式）
 for (const f of ['src/js/panel/store.js', 'src/js/panel/page_actions.js', 'src/js/panel/page_interact.js',

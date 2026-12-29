@@ -183,6 +183,24 @@ function drawVectorIcon(kind, cx, cy, size, u) {
     ctx.lineWidth = s * 0.09;
     ctx.strokeStyle = 'rgba(255,255,255,0.92)';
     ctx.stroke();
+  } else if (kind === 'gear') {
+    // 系统命令：齿轮（8 齿 + 中心孔），深底/高亮底都看得清
+    ctx.fillStyle = '#fbbf24';
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1.4 * u;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const tx = cx + Math.cos(a) * s * 0.40, ty = cy + Math.sin(a) * s * 0.40;
+      ctx.save(); ctx.translate(tx, ty); ctx.rotate(a);
+      ctx.rect(-s * 0.09, -s * 0.11, s * 0.18, s * 0.22);
+      ctx.restore();
+    }
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, s * 0.34, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, s * 0.15, 0, Math.PI * 2);
+    ctx.fillStyle = '#78350f'; ctx.fill();
   } else if (kind === 'plus') {
     ctx.strokeStyle = '#7dd3fc';
     ctx.lineWidth = s * 0.20;

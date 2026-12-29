@@ -2,6 +2,7 @@
 mod characters;
 mod config;
 mod stash;
+mod vault;
 mod updater;
 // 非全屏置顶 Z 序决策纯逻辑（win.rs 使用；其他平台仅编译不调用）
 #[allow(dead_code)]
@@ -29,6 +30,7 @@ mod platform {
     pub fn window_at(_x0: f64, _x1: f64, _y: f64, _tol: f64) -> Option<ForegroundInfo> { None }
     pub fn window_gone(_id: i64) -> bool { false }
     pub fn volume_pct() -> Option<f64> { None }
+    pub fn power_state() -> serde_json::Value { serde_json::json!({ "present": false, "ac": false, "charging": false, "pct": null }) }
     pub fn audio_peak() -> Option<f64> { None }
     pub fn audio_reset() {}
     pub fn lbutton_down() -> bool { false }
@@ -40,6 +42,7 @@ mod platform {
     pub fn set_sock_hwnd(_hwnd: isize) {}
     pub fn set_pet_visible(_visible: bool) {}
     pub fn bring_topmost_no_activate(_hwnd: isize) {}
+    pub fn register_aux_topmost(_hwnd: isize) {}
     pub fn set_pin_topmost(_on: bool) {}
     pub fn set_pet_dragging(_hwnd: isize, _on: bool) {}
     pub fn set_fullscreen(_on: bool) {}
@@ -53,6 +56,7 @@ mod platform {
     pub fn local_timestamp() -> Option<String> { None }
     pub fn known_folder_path(_kind: &str) -> Option<std::path::PathBuf> { None }
     pub fn shutdown_hooks() {}
+    pub fn drag_out_files(_paths: &[std::path::PathBuf]) -> Result<bool, String> { Err("当前平台不支持拖出".into()) }
 }
 
 use serde::Serialize;
@@ -129,6 +133,11 @@ pub struct AppState {
     /// 抽屉拖动中/刚拖完时刻：原生拖拽短暂失焦不关抽屉
     pub stash_drawer_dragging: AtomicBool,
     pub stash_drawer_drag_ended_ms: AtomicU64,
+    /// 抽屉期望状态（stash7）：toggle 以此为准，不以 is_visible 猜；
+    /// 期望开但被压掉/秒关时右键重开而不是反关。gen 防延迟重申复活已关抽屉。
+    pub stash_drawer_open: AtomicBool,
+    pub stash_drawer_gen: AtomicU64,
+    pub stash_drawer_opened_ms: AtomicU64,
     /// 飞袜窗口来源仲裁（M17）：单 sock 窗口多只桌宠共用，记录当前
     /// owner 窗口 label 与代次；非 owner 的 hide/move 不得干扰在飞的袜子
     pub sock_owner: Mutex<Option<(String, u64)>>,
@@ -186,6 +195,9 @@ impl AppState {
             path_icon_cache: Mutex::new(std::collections::HashMap::new()),
             stash_drawer_dragging: AtomicBool::new(false),
             stash_drawer_drag_ended_ms: AtomicU64::new(0),
+            stash_drawer_open: AtomicBool::new(false),
+            stash_drawer_gen: AtomicU64::new(0),
+            stash_drawer_opened_ms: AtomicU64::new(0),
             sock_owner: Mutex::new(None),
             shot: Mutex::new(None),
             pin_images: Mutex::new(HashMap::new()),
@@ -1091,6 +1103,7 @@ fn set_pets_hidden(app: AppHandle, state: State<AppState>, hidden: bool) {
             if let Some(panel) = app.get_webview_window("panel") {
                 let _ = panel.show();
                 let _ = panel.set_focus();
+                schedule_front_reassert(&app, "panel", false);
                 restored_aux = true;
             }
         }
@@ -1098,6 +1111,7 @@ fn set_pets_hidden(app: AppHandle, state: State<AppState>, hidden: bool) {
             if let Some(cal) = app.get_webview_window("calibrator") {
                 let _ = cal.show();
                 let _ = cal.set_focus();
+                schedule_front_reassert(&app, "calibrator", false);
                 restored_aux = true;
             }
         }
@@ -1388,6 +1402,43 @@ fn sock_hide(
     }
 }
 
+/// 打开后延迟重申前台：拖拽刚结束时前台锁/异步 SetWindowPos 竞态会让面板/抽屉
+/// 偶尔落到其他窗口后面（stash5 实机反馈）。120ms+450ms 两次重申，
+/// 窗口已隐藏/前台是系统浮层（开始菜单等）时跳过，不破坏让位规则。
+fn schedule_front_reassert(app: &AppHandle, label: &'static str, keep_topmost: bool) {
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            for delay in [120u64, 450] {
+                std::thread::sleep(Duration::from_millis(delay));
+                let Some(w) = app.get_webview_window(label) else { return };
+                if !w.is_visible().unwrap_or(false) { return; }
+                // stash7：抽屉已关（期望状态关）时延迟重申不得复活它
+                if label == "stash"
+                    && !app.state::<AppState>().stash_drawer_open.load(Ordering::SeqCst) {
+                    return;
+                }
+                if platform::foreground_is_system_overlay() { continue; }
+                if let Ok(hwnd) = w.hwnd() {
+                    let h = hwnd.0 as isize;
+                    if platform::foreground_hwnd() == h { continue; }
+                    if keep_topmost {
+                        // 不带 SHOWWINDOW：只抬层级，绝不把已隐藏窗口复活（stash7 钉图后抽屉反复弹出）
+                        platform::reassert_topmost_no_show(h);
+                    } else {
+                        platform::bring_window_to_front(h);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, label, keep_topmost);
+    }
+}
+
 #[tauri::command]
 async fn open_panel(app: AppHandle, state: State<'_, AppState>, page: String) -> Result<(), String> {
     let _g = async_lock(&PANEL_BUILD_LOCK).lock().await;
@@ -1582,6 +1633,7 @@ async fn open_panel(app: AppHandle, state: State<'_, AppState>, page: String) ->
         }
         let _ = panel.set_focus();
     }
+    schedule_front_reassert(&app, "panel", false);
     let open_payload = serde_json::json!({ "page": page });
     let _ = app.emit_to("panel", "panel-open", open_payload.clone());
     for (label, w) in app.webview_windows() {
@@ -2359,7 +2411,12 @@ async fn open_calibrator(app: AppHandle, state: State<'_, AppState>, char_id: Op
     if let Some(win) = app.get_webview_window("calibrator") {
         let _ = win.show();
         let _ = win.unminimize();
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            platform::bring_window_to_front(hwnd.0 as isize);
+        }
         let _ = win.set_focus();
+        schedule_front_reassert(&app, "calibrator", false);
         let _ = app.emit_to("calibrator", "calibrator-open", serde_json::json!({ "charId": char_id }));
         return Ok(());
     }
@@ -2396,7 +2453,12 @@ async fn open_calibrator(app: AppHandle, state: State<'_, AppState>, char_id: Op
             }
         }
     };
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        platform::bring_window_to_front(hwnd.0 as isize);
+    }
     let _ = win.set_focus();
+    schedule_front_reassert(&app, "calibrator", false);
     let _ = app.emit_to("calibrator", "calibrator-open", serde_json::json!({ "charId": char_id }));
     Ok(())
 }
@@ -2691,6 +2753,8 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
             }
         });
         let _ = app.emit_to("shot", "shot-open", serde_json::json!({}));
+        // 截图互动：抓屏完成后才通知桌宠切动作（不污染截图本身），所有入口共用
+        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "start" }));
         Ok(true)
     }
     #[cfg(not(windows))]
@@ -2731,8 +2795,13 @@ fn release_shot_raw(state: State<AppState>) {
 
 #[tauri::command]
 fn close_shot(app: AppHandle, state: State<AppState>) {
+    let was_open = state.shot.lock().map(|s| s.is_some()).unwrap_or(false);
     if let Ok(mut s) = state.shot.lock() {
         *s = None;
+    }
+    if was_open {
+        // 保存/复制/钉图/取消都走 close_shot：截图互动进入结束保持
+        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "end" }));
     }
     platform::set_shot_hwnd(0);
     if let Some(win) = app.get_webview_window("shot") {
@@ -2824,6 +2893,11 @@ async fn pin_shot(
     }
     let _ = win.set_always_on_top(true);
     let _ = win.show();
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        platform::register_aux_topmost(hwnd.0 as isize);
+        platform::bring_topmost_no_activate(hwnd.0 as isize);
+    }
     Ok(true)
 }
 
@@ -2997,6 +3071,22 @@ fn open_path(path: String) -> Result<(), String> {
 /// 圆环真图标：提取本地路径的系统图标（Windows SHGetFileInfoW，lnk/exe/文件夹/.url），
 /// 返回 { w: 32, h: 32, rgba: number[] }；非 Windows / 网址 / 路径不存在 / 提取失败返回 null，
 /// 前端走矢量兜底。提取可能碰磁盘/网络盘，放后台线程不堵主线程。
+/// 圆环系统命令：白名单枚举分发（Windows），mac/其他平台干净报错不崩。
+#[tauri::command]
+async fn run_ring_command(cmd: String, path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || platform::ring_system_command(&cmd, &path))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cmd, path);
+        Err("系统命令仅 Windows 可用".to_string())
+    }
+}
+
 #[tauri::command]
 async fn get_path_icon(app: AppHandle, path: String) -> Option<serde_json::Value> {
     let p = path.trim().to_string();
@@ -3431,6 +3521,28 @@ async fn stash_copy(state: State<'_, AppState>, id: String) -> Result<(), String
         .map_err(|e| e.to_string())?
 }
 
+
+/// 暂存拖出（stash9）：选中条目按系统文件列表拖放（图片原文件 + 文字临时 txt）。
+/// 拖放期间复用抽屉 dragging 标志防失焦秒关；结束写 drag_ended 走 500ms 宽限，
+/// 之后恢复失焦关闭。拖出不删除条目。async 命令在阻塞线程跑 DoDragDrop，不堵主线程建窗路径。
+#[tauri::command]
+async fn stash_drag_out(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> Result<bool, String> {
+    let cfg = state.cfg_path().clone();
+    let files = stash::drag_out_files(&cfg, &ids)?;
+    let st = app.state::<AppState>();
+    st.stash_drawer_dragging.store(true, Ordering::SeqCst);
+    let res = tauri::async_runtime::spawn_blocking(move || platform::drag_out_files(&files))
+        .await
+        .map_err(|e| e.to_string())?;
+    st.stash_drawer_dragging.store(false, Ordering::SeqCst);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    st.stash_drawer_drag_ended_ms.store(ms, Ordering::SeqCst);
+    res
+}
+
 #[tauri::command]
 fn stash_delete(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
     stash::delete_item(state.cfg_path(), &id)?;
@@ -3450,6 +3562,261 @@ fn stash_clear(app: AppHandle, state: State<AppState>, keep_pinned: bool) -> Res
     stash::clear(state.cfg_path(), keep_pinned)?;
     emit_stash_changed(&app, "clear");
     Ok(())
+}
+
+
+// ---------- 密码本（stash6：独立加密区，主密码解锁） ----------
+fn vault_cfg_num(cfg: &PathBuf, key: &str, dflt: f64) -> f64 {
+    std::fs::read_to_string(cfg).ok()
+        .and_then(|t| config::ini_get(&t, "pet", key))
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(dflt)
+}
+
+/// 检查自动锁；返回是否已解锁。超时清密钥与条目。
+fn vault_check_lock(cfg: &PathBuf) -> bool {
+    let mins = vault_cfg_num(cfg, "vault_lock_mins", 5.0);
+    let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.key.is_none() { return false; }
+    if mins > 0.0 && vault::now_ms() - st.last_active_ms > (mins * 60_000.0) as i64 {
+        st.key = None;
+        st.entries.clear();
+        return false;
+    }
+    true
+}
+
+fn vault_touch() {
+    if let Ok(mut st) = vault::state().lock() { st.last_active_ms = vault::now_ms(); }
+}
+
+#[tauri::command]
+fn vault_status(state: State<AppState>) -> serde_json::Value {
+    let cfg = state.cfg_path().clone();
+    let exists = vault::vault_path(&cfg).exists();
+    let unlocked = exists && vault_check_lock(&cfg);
+    serde_json::json!({ "exists": exists, "unlocked": unlocked })
+}
+
+#[tauri::command]
+async fn vault_setup(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    if password.chars().count() < 6 { return Err("主密码至少 6 位".into()); }
+    let cfg = state.cfg_path().clone();
+    if vault::vault_path(&cfg).exists() { return Err("密码本已存在，请直接解锁".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let salt = vault::random_bytes(16);
+        let key = vault::derive_key(&password, &salt, vault::ITERS);
+        vault::save(&cfg, &key, &salt, &[])?;
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        st.key = Some(key); st.entries = Vec::new(); st.fails = 0;
+        st.last_active_ms = vault::now_ms();
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vault_unlock(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let cfg = state.cfg_path().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+            if vault::now_ms() < st.lockout_until_ms {
+                let secs = (st.lockout_until_ms - vault::now_ms() + 999) / 1000;
+                return Err(format!("错误次数过多，请 {secs} 秒后再试"));
+            }
+        }
+        let text = std::fs::read_to_string(vault::vault_path(&cfg))
+            .map_err(|_| "还没有密码本，请先设置主密码".to_string())?;
+        match vault::decrypt_file(&password, &text) {
+            Ok((key, _salt, entries)) => {
+                let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+                st.key = Some(key); st.entries = entries; st.fails = 0;
+                st.last_active_ms = vault::now_ms();
+                Ok(())
+            }
+            Err(e) => {
+                let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+                st.fails += 1;
+                if st.fails >= 5 {
+                    // 限次：5 次错锁 30 秒，之后每次翻倍上限 10 分钟
+                    let backoff = (30_000i64 << (st.fails - 5).min(4)).min(600_000);
+                    st.lockout_until_ms = vault::now_ms() + backoff;
+                    return Err(format!("主密码不对（已错 {} 次，锁定 {} 秒）", st.fails, backoff / 1000));
+                }
+                Err(format!("{e}（已错 {} 次，5 次后暂时锁定）", st.fails))
+            }
+        }
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn vault_lock() {
+    if let Ok(mut st) = vault::state().lock() {
+        st.key = None;
+        st.entries.clear();
+    }
+}
+
+#[tauri::command]
+fn vault_list(state: State<AppState>) -> Result<serde_json::Value, String> {
+    let cfg = state.cfg_path().clone();
+    if !vault_check_lock(&cfg) { return Err("密码本已锁定".into()); }
+    vault_touch();
+    let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+    // 列表不回密码明文，只回掩码长度；复制走 vault_copy 服务端解密
+    let items: Vec<serde_json::Value> = st.entries.iter().map(|e| serde_json::json!({
+        "id": e.id, "name": e.name, "account": e.account, "note": e.note,
+        "pw_len": e.password.chars().count(), "ts": e.ts,
+    })).collect();
+    Ok(serde_json::json!({ "items": items }))
+}
+
+fn vault_persist(cfg: &PathBuf) -> Result<(), String> {
+    let (key, entries) = {
+        let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        (st.key.ok_or("密码本已锁定")?, st.entries.clone())
+    };
+    let salt = vault::file_salt(cfg).ok_or("密码本文件不存在")?;
+    vault::save(cfg, &key, &salt, &entries)
+}
+
+#[tauri::command]
+fn vault_save_entry(state: State<AppState>, entry: serde_json::Value) -> Result<String, String> {
+    let cfg = state.cfg_path().clone();
+    if !vault_check_lock(&cfg) { return Err("密码本已锁定".into()); }
+    let get = |k: &str| entry.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut id = get("id");
+    {
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        if id.is_empty() {
+            id = format!("v{}", hex::encode(&vault::random_bytes(6)));
+            st.entries.insert(0, vault::VaultEntry {
+                id: id.clone(), name: get("name"), account: get("account"),
+                password: get("password"), note: get("note"), ts: vault::now_ms(),
+            });
+        } else if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
+            e.name = get("name"); e.account = get("account");
+            let pw = get("password");
+            if !pw.is_empty() { e.password = pw; } // 编辑时密码留空=不改
+            e.note = get("note"); e.ts = vault::now_ms();
+        } else { return Err("条目不存在".into()); }
+    }
+    vault_persist(&cfg)?;
+    vault_touch();
+    Ok(id)
+}
+
+#[tauri::command]
+fn vault_delete(state: State<AppState>, id: String) -> Result<(), String> {
+    let cfg = state.cfg_path().clone();
+    if !vault_check_lock(&cfg) { return Err("密码本已锁定".into()); }
+    {
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.retain(|e| e.id != id);
+    }
+    vault_persist(&cfg)?;
+    vault_touch();
+    Ok(())
+}
+
+/// 复制账号/密码：服务端取明文进剪贴板，登记抑制防回流暂存箱，
+/// 到时自动清（仅当剪贴板仍是该内容时清，不误清用户新复制）。
+#[tauri::command]
+async fn vault_copy(state: State<'_, AppState>, id: String, field: String) -> Result<(), String> {
+    let cfg = state.cfg_path().clone();
+    if !vault_check_lock(&cfg) { return Err("密码本已锁定".into()); }
+    let text = {
+        let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        let e = st.entries.iter().find(|e| e.id == id).ok_or("条目不存在")?;
+        if field == "account" { e.account.clone() } else { e.password.clone() }
+    };
+    if text.is_empty() { return Err("该字段为空".into()); }
+    stash::suppress_text(&text);
+    let secs = vault_cfg_num(&cfg, "vault_clip_secs", 20.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(text.clone()).map_err(|e| e.to_string())?;
+        if secs > 0.0 {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs_f64(secs));
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.get_text().map(|t| t == text).unwrap_or(false) {
+                        let _ = cb.set_text(String::new());
+                    }
+                }
+            });
+        }
+        Ok::<(), String>(())
+    }).await.map_err(|e| e.to_string())??;
+    vault_touch();
+    Ok(())
+}
+
+#[tauri::command]
+async fn vault_change_password(state: State<'_, AppState>, old_password: String, new_password: String) -> Result<(), String> {
+    if new_password.chars().count() < 6 { return Err("新主密码至少 6 位".into()); }
+    let cfg = state.cfg_path().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = std::fs::read_to_string(vault::vault_path(&cfg))
+            .map_err(|_| "还没有密码本".to_string())?;
+        let (_k, _s, entries) = vault::decrypt_file(&old_password, &text)
+            .map_err(|_| "原主密码不对".to_string())?;
+        let salt = vault::random_bytes(16);
+        let key = vault::derive_key(&new_password, &salt, vault::ITERS);
+        vault::save(&cfg, &key, &salt, &entries)?;
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        st.key = Some(key); st.entries = entries; st.fails = 0;
+        st.last_active_ms = vault::now_ms();
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// 导出加密备份（就是 vault.dat 内容，仍需主密码才能打开）
+#[tauri::command]
+async fn vault_export(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let cfg = state.cfg_path().clone();
+    let text = std::fs::read_to_string(vault::vault_path(&cfg))
+        .map_err(|_| "还没有密码本".to_string())?;
+    let app_c = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_c.dialog().file().set_title("导出密码本加密备份")
+            .set_file_name("dazhuang-vault-backup.dat")
+            .add_filter("密码本备份", &["dat"])
+            .blocking_save_file()
+    }).await.map_err(|e| e.to_string())?;
+    let Some(fp) = picked else { return Ok(false) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// 导入加密备份：验主密码通过才覆盖当前密码本（导入前旧文件留 .bak）
+#[tauri::command]
+async fn vault_import(app: AppHandle, state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let cfg = state.cfg_path().clone();
+    let app_c = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_c.dialog().file().set_title("导入密码本加密备份")
+            .add_filter("密码本备份", &["dat"])
+            .blocking_pick_file()
+    }).await.map_err(|e| e.to_string())?;
+    let Some(fp) = picked else { return Err("已取消".into()) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let (key, _salt, entries) = vault::decrypt_file(&password, &text)
+            .map_err(|_| "备份的主密码不对，未导入".to_string())?;
+        let dest = vault::vault_path(&cfg);
+        if dest.exists() {
+            let _ = std::fs::copy(&dest, dest.with_extension("dat.bak"));
+        }
+        std::fs::write(&dest, &text).map_err(|e| e.to_string())?;
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        st.key = Some(key); st.entries = entries; st.fails = 0;
+        st.last_active_ms = vault::now_ms();
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 截图/拖入等前端主动入箱（RGBA 原始字节 + 头）。source=shot 时受截图入箱开关门控，
@@ -3551,7 +3918,7 @@ const STASH_DRAWER_W: f64 = 340.0;
 const STASH_DRAWER_H: f64 = 480.0;
 
 /// 抽屉贴桌宠侧边弹出：靠边翻侧、钳制工作区（与 shared/stash_logic.js 同口径，物理像素）。
-fn stash_drawer_pos(app: &AppHandle) -> (f64, f64, f64) {
+fn side_window_pos(app: &AppHandle, win_w: f64, win_h: f64) -> (f64, f64, f64) {
     let pet = app.get_webview_window("pet");
     let primary = pet
         .as_ref()
@@ -3569,8 +3936,8 @@ fn stash_drawer_pos(app: &AppHandle) -> (f64, f64, f64) {
     };
     // Windows 坐标为物理像素、macOS 为逻辑点（monitor_to_rect 已按平台归一），抽屉尺寸同口径
     let unit = if cfg!(windows) { scale } else { 1.0 };
-    let dw = STASH_DRAWER_W * unit;
-    let dh = STASH_DRAWER_H * unit;
+    let dw = win_w * unit;
+    let dh = win_h * unit;
     let gap = 6.0 * unit; // 紧贴可见像素外侧
     let (px, py, pw, ph) = pet
         .as_ref()
@@ -3610,8 +3977,21 @@ fn stash_drawer_pos(app: &AppHandle) -> (f64, f64, f64) {
     (x, y, scale)
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn open_stash_drawer(app: &AppHandle) -> Result<(), String> {
-    let (x, y, _scale) = stash_drawer_pos(app);
+    {
+        let st = app.state::<AppState>();
+        st.stash_drawer_open.store(true, Ordering::SeqCst);
+        st.stash_drawer_gen.fetch_add(1, Ordering::SeqCst);
+        st.stash_drawer_opened_ms.store(now_ms(), Ordering::SeqCst);
+    }
+    let (x, y, _scale) = side_window_pos(app, STASH_DRAWER_W, STASH_DRAWER_H);
     let win = if let Some(w) = app.get_webview_window("stash") {
         w
     } else {
@@ -3634,12 +4014,23 @@ fn open_stash_drawer(app: &AppHandle) -> Result<(), String> {
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     apply_rect_on_window(&win, Some(&state), x, y, STASH_DRAWER_W, STASH_DRAWER_H);
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        platform::register_aux_topmost(hwnd.0 as isize);
+        platform::bring_topmost_to_front(hwnd.0 as isize);
+    }
     let _ = win.set_focus();
+    schedule_front_reassert(app, "stash", true);
     let _ = app.emit_to("stash", "stash-open", serde_json::json!({}));
     Ok(())
 }
 
 fn close_stash_drawer(app: &AppHandle) {
+    {
+        let st = app.state::<AppState>();
+        st.stash_drawer_open.store(false, Ordering::SeqCst);
+        st.stash_drawer_gen.fetch_add(1, Ordering::SeqCst);
+    }
     if let Some(w) = app.get_webview_window("stash") {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
@@ -3702,12 +4093,80 @@ async fn stash_toggle_drawer(app: AppHandle, anchor: Option<StashAnchor>) -> Res
         .get_webview_window("stash")
         .map(|w| w.is_visible().unwrap_or(false))
         .unwrap_or(false);
-    if visible {
+    // 期望开但实际不可见（被钉图/失焦竞态压掉）→ 重开，不反关（stash7）
+    let desired = app.state::<AppState>().stash_drawer_open.load(Ordering::SeqCst);
+    if desired && visible {
         close_stash_drawer(&app);
         Ok(false)
     } else {
         open_stash_drawer(&app)?;
         Ok(true)
+    }
+}
+
+const SYSINFO_W: f64 = 300.0;
+const SYSINFO_H: f64 = 420.0;
+static SYSINFO_LOCK: OnceLock<tauri::async_runtime::Mutex<()>> = OnceLock::new();
+
+/// 悬停系统信息窗：贴可见像素侧边（与抽屉同定位），不抢焦点；返回窗口矩形供前端判移开。
+#[tauri::command]
+async fn sysinfo_open(app: AppHandle, anchor: Option<StashAnchor>) -> Result<serde_json::Value, String> {
+    stash_store_anchor(&app, anchor);
+    let _g = async_lock(&SYSINFO_LOCK).lock().await;
+    let (x, y, scale) = side_window_pos(&app, SYSINFO_W, SYSINFO_H);
+    let win = if let Some(w) = app.get_webview_window("sysinfo") {
+        w
+    } else {
+        WebviewWindowBuilder::new(&app, "sysinfo", WebviewUrl::App("sysinfo.html".into()))
+            .title("系统信息")
+            .transparent(true)
+            .decorations(false)
+            .shadow(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .focused(false)
+            .visible(false)
+            .inner_size(SYSINFO_W, SYSINFO_H)
+            .build()
+            .map_err(|e| format!("打开系统信息失败: {e}"))?
+    };
+    let state = app.state::<AppState>();
+    apply_rect_on_window(&win, Some(&state), x, y, SYSINFO_W, SYSINFO_H);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    apply_rect_on_window(&win, Some(&state), x, y, SYSINFO_W, SYSINFO_H);
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        platform::register_aux_topmost(hwnd.0 as isize);
+        platform::bring_topmost_no_activate(hwnd.0 as isize);
+    }
+    schedule_front_reassert(&app, "sysinfo", true);
+    let _ = app.emit_to("sysinfo", "sysinfo-open", serde_json::json!({}));
+    let unit = if cfg!(windows) { scale } else { 1.0 };
+    Ok(serde_json::json!({ "x": x, "y": y, "w": SYSINFO_W * unit, "h": SYSINFO_H * unit }))
+}
+
+#[tauri::command]
+fn sysinfo_close(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("sysinfo") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+            let _ = app.emit_to("sysinfo", "sysinfo-closed", serde_json::json!({}));
+        }
+    }
+}
+
+/// 采样仅信息窗显示期间由其 JS 每秒调用；非 Windows 返回 null 前端显示 --。
+#[tauri::command]
+async fn sysinfo_sample() -> Option<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(platform::sysinfo_sample).await.ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -4260,7 +4719,7 @@ fn spawn_clipboard(app: AppHandle) {
                             emit_stash_changed(&app, "text");
                         }
                     }
-                    if text.chars().count() <= 500 {
+                    if text.chars().count() <= 500 && !stash::is_suppressed(&text) {
                         if let Some(pet) = app.get_webview_window("pet") {
                             let _ = pet.emit("clip", serde_json::json!({ "text": text }));
                         }
@@ -4368,6 +4827,22 @@ fn spawn_audio(app: AppHandle) {
 
 #[cfg(not(windows))]
 fn spawn_audio(_app: AppHandle) {}
+
+/// 电源状态低频采样（stash8）：30 秒一次发 power-state 给主宠，
+/// 跃迁判定（只触发一次/低电量不重复）在前端 shared/power_react。
+/// 无电池台式机 present=false 前端不触发；非 Windows 无实现不发。
+#[cfg(any(windows, target_os = "macos"))]
+fn spawn_power_watch(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        loop {
+            let _ = app.emit_to("pet", "power-state", platform::power_state());
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn spawn_power_watch(_app: AppHandle) {}
 
 /// 轮询桌面新出现的文件夹 → folder-new 事件（peek_folder 开着才扫）
 fn spawn_folder_watch(app: AppHandle) {
@@ -4588,6 +5063,7 @@ pub fn run() {
             pin_close,
             pin_zoom,
             open_path,
+            run_ring_command,
             pick_path,
             get_path_icon,
             save_shot_file,
@@ -4602,6 +5078,17 @@ pub fn run() {
             register_stash_hotkey,
             stash_list,
             stash_copy,
+            vault_status,
+            vault_setup,
+            vault_unlock,
+            vault_lock,
+            vault_list,
+            vault_save_entry,
+            vault_delete,
+            vault_copy,
+            vault_change_password,
+            vault_export,
+            vault_import,
             stash_delete,
             stash_pin,
             stash_clear,
@@ -4613,6 +5100,10 @@ pub fn run() {
             stash_drawer_dragging,
             stash_close_drawer,
             stash_toggle_drawer,
+            stash_drag_out,
+            sysinfo_open,
+            sysinfo_close,
+            sysinfo_sample,
             quit_app,
             debug_log
         ])
@@ -4671,6 +5162,7 @@ pub fn run() {
             spawn_clipboard(handle.clone());
             spawn_volume(handle.clone());
             spawn_audio(handle.clone());
+            spawn_power_watch(handle.clone());
             spawn_folder_watch(handle.clone());
             if let Some(target) = startup_summon.clone() {
                 // 本进程就是主实例且带 --summon 启动：等前端监听就绪再发
@@ -4860,7 +5352,11 @@ pub fn run() {
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     let ended = st.stash_drawer_drag_ended_ms.load(Ordering::SeqCst);
-                    if !st.stash_drawer_dragging.load(Ordering::SeqCst)
+                    let opened = st.stash_drawer_opened_ms.load(Ordering::SeqCst);
+                    // 打开后 800ms 宽限：钉图/截图窗焦点洗牌不秒关抽屉（stash7）
+                    if st.stash_drawer_open.load(Ordering::SeqCst)
+                        && !st.stash_drawer_dragging.load(Ordering::SeqCst)
+                        && now_ms.saturating_sub(opened) >= 800
                         && now_ms.saturating_sub(ended) >= 500
                     {
                         close_stash_drawer(&window.app_handle());

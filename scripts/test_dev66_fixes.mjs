@@ -43,7 +43,7 @@ for (const fn of ['doPokeHead', 'doPressHead', 'doPetHead', 'doPokeBody']) {
 }
 ok(petMain.includes('const interactPaused = isInteractPausingSwitch(t);'), 'main.js 查询互动暂停状态');
 ok(petMain.includes('engine.dwellUntil += tickDt;'), '互动暂停期间冻结 dwellUntil 倒计时');
-ok(petMain.includes('if (!busy && !interactPaused && t >= engine.dwellUntil && !S.musicOn)'), '互动暂停期间禁止自动切换动作');
+ok(petMain.includes('if (!busy && !interactPaused && t >= engine.dwellUntil && !S.musicOn && !(S.react && S.react.active))'), '互动暂停/截图电源保持期间禁止自动切换动作');
 
 // 4. 设置窗口右下角「角色助手」入口（同 Desktop 胶囊形状、默认同版本字色、悬停同 Desktop 样式）
 ok(store.includes('class="chip footer-cal-btn" id="btn-footer-calibrator"'), 'footer 含角色助手胶囊按钮且复用 .chip 形态');

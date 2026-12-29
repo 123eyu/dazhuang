@@ -1989,6 +1989,9 @@ export class Engine {
       doze: st.doze === true,
       music: st.music === true || (Array.isArray(this.notes) && this.notes.length > 0),
       typing: st.typing === true || (Array.isArray(this.bubbles) && this.bubbles.length > 0),
+      shot: st.shot === true || on('shot'),
+      power: st.power === true || on('power'),
+      lowbatt: st.lowbatt === true || on('lowbatt'),
       // legacy
       zzz: this.zzzEnabled !== false,
       dizzy: (Number(this.dizzy) > 0.02) || !!this.dragging,
