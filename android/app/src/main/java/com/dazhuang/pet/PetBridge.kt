@@ -1,6 +1,7 @@
 package com.dazhuang.pet
 
 import android.content.Context
+import android.os.Build
 import android.content.Intent
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -33,6 +34,17 @@ class PetBridge(
 
     companion object {
         const val VERSION = "3.0.1-62-Dev.77"
+        // 更新源统计用 UA：DaZhuang/<版本> (android; <架构>)，便于服务端按平台/版本拆分存量
+        val USER_AGENT: String by lazy {
+            val arch = when (Build.SUPPORTED_ABIS.firstOrNull()) {
+                "arm64-v8a" -> "arm64"
+                "armeabi-v7a" -> "armv7"
+                "x86_64" -> "x86_64"
+                "x86" -> "x86"
+                else -> Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
+            }
+            "DaZhuang/$VERSION (android; $arch)"
+        }
         // 在线更新地址固定内置，不再暴露给用户配置
         const val UPDATE_URL = "https://kejiruanku.cc.cd/dazhuang/latest.json"
 
@@ -306,7 +318,7 @@ class PetBridge(
                 val conn = openHttp(trimmed).apply {
                     connectTimeout = tmo
                     readTimeout = tmo
-                    setRequestProperty("User-Agent", "DeskBoy")
+                    setRequestProperty("User-Agent", USER_AGENT)
                 }
                 try {
                     val code = conn.responseCode
@@ -458,7 +470,7 @@ class PetBridge(
         val conn = openHttp(url).apply {
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
-            setRequestProperty("User-Agent", "DeskBoy")
+            setRequestProperty("User-Agent", USER_AGENT)
         }
         return try {
             val code = conn.responseCode
@@ -641,7 +653,7 @@ class PetBridge(
                         var c = openHttp(u).apply {
                             connectTimeout = connectMs
                             readTimeout = headerReadMs
-                            setRequestProperty("User-Agent", "DeskBoy")
+                            setRequestProperty("User-Agent", USER_AGENT)
                             if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
                         }
                         if (c.responseCode == 416 && existing > 0) {
@@ -652,7 +664,7 @@ class PetBridge(
                             c = openHttp(u).apply {
                                 connectTimeout = connectMs
                                 readTimeout = headerReadMs
-                                setRequestProperty("User-Agent", "DeskBoy")
+                                setRequestProperty("User-Agent", USER_AGENT)
                             }
                         }
                         val code = c.responseCode
@@ -815,7 +827,7 @@ class PetBridge(
             connectTimeout = 15000
             readTimeout = 20000
             requestMethod = "GET"
-            setRequestProperty("User-Agent", "DeskBoy")
+            setRequestProperty("User-Agent", USER_AGENT)
         }
         try {
             // 404 等错误页不能当清单 JSON 解析后被吞成「已是最新」

@@ -153,13 +153,31 @@ pub fn newer(remote: &str, local: &str) -> bool {
     false
 }
 
+/// 更新源统计用 UA：DaZhuang/<版本> (<平台>; <架构>)，便于服务端按平台/版本拆分存量。
+fn user_agent() -> String {
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else {
+        std::env::consts::OS
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("DaZhuang/{} ({platform}; {arch})", env!("CARGO_PKG_VERSION"))
+}
+
 pub fn http_client_builder(
     timeout: Duration,
 ) -> Result<reqwest::blocking::ClientBuilder, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent("DeskBoy");
+        .user_agent(user_agent());
     let (mode, url) = current_proxy();
     match mode.as_str() {
         "direct" => {
