@@ -43,7 +43,7 @@ export function renderSetup() {
           </select></div>
         <div class="row"><div class="grow"><div class="label">吸附窗口</div><div class="desc">坐到前台窗口上边缘并跟随移动，关闭则固定在原地</div></div>${switchHtml(!!p.follow, 'follow')}</div>
         <div class="row${p.pin_topmost !== 0 ? ' ia-disabled' : ''}" id="taskbar-guard-row"><div class="grow"><div class="label">任务栏遮挡保护</div><div class="desc" id="taskbar-guard-desc">${p.pin_topmost !== 0 ? '已开启全屏置顶，默认压在任务栏之上；关闭全屏置顶后可调整' : '桌宠与任务栏重叠时保持在任务栏之上（遇到全屏应用自动让位）'}</div></div>${switchHtml(p.taskbar_guard !== 0, 'taskbar_guard', p.pin_topmost !== 0)}</div>
-        <div class="row"><div class="grow"><div class="label">全屏置顶</div><div class="desc">置于所有应用（含全屏与任务栏）之上；关闭后保持在普通窗口之上，遇到全屏应用、开始菜单自动让位</div></div>${switchHtml(p.pin_topmost !== 0, 'pin_topmost')}</div>
+        <div class="row"><div class="grow"><div class="label">全屏置顶</div><div class="desc">非全屏任何情况下居首位：置于所有普通应用、任务栏、开始菜单、右键菜单之上（重叠时会盖住这些浮层），全屏应用仍自动让位不压游戏；关闭后保持在普通窗口之上，遇到全屏应用、开始菜单自动让位</div></div>${switchHtml(p.pin_topmost !== 0, 'pin_topmost')}</div>
         <div class="row"><div class="grow"><div class="label">键盘监听</div><div class="desc">敲键盘时切换打字互动（关闭可降低 CPU 占用）</div></div>${switchHtml(p.key_log !== 0, 'key_log')}</div>
         <div class="row"><div class="grow"><div class="label">听歌检测</div><div class="desc">扬声器播放声音时自动戴耳机（仅 Windows）</div></div>${switchHtml(!!p.music, 'music')}</div>
         <div class="row"><div class="grow"><div class="label">剪贴板提醒</div><div class="desc">复制文字后头顶提示；暂存箱开启时在暂存条目上加提醒、点角色照常互动，关闭暂存时点角色快速加提醒</div></div>${switchHtml(!!p.clip, 'clip')}</div>

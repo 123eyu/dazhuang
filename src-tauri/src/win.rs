@@ -1225,6 +1225,7 @@ fn is_taskbar_or_preview_class(cls: &str) -> bool {
     )
 }
 
+#[allow(dead_code)] // stash23 置顶路径不再豁免浮层，保留供普通口径参考
 fn is_z_overlay_exempt_class(cls: &str) -> bool {
     matches!(
         cls,
@@ -1877,6 +1878,15 @@ fn schedule_taskbar_recheck() {
 
 /// 开启「全屏置顶」时：在避免抢夺系统右键菜单与输入法浮层的前提下，将桌宠保持在遮挡它的任务栏/全屏/普通窗口之上
 pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
+    // 截图编辑期桌宠已在编辑窗之上居首，守护暂停避免 relift 辅助窗盖编辑窗
+    if shot_editing() {
+        return;
+    }
+    // stash23 更正口径：全屏应用仍让位（不压全屏游戏），非全屏任何情况居首；
+    // 退出全屏后周期自愈 700ms 内抬回
+    if is_pet_monitor_fullscreen(pet_hwnd) {
+        return;
+    }
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
@@ -1891,9 +1901,9 @@ pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
     while cur != 0 && steps < 256 {
         if unsafe { IsWindowVisible(cur) } != 0 && !ours(cur) && !is_cloaked(cur) {
             let cls = class_of(cur);
-            if cls == "#32768" {
-                return;
-            }
+            // stash23（kaiwen：置顶任何情况下居首位）：右键菜单（#32768）不再
+            // 让位，菜单压住桌宠也算遮挡、抬回其上。代价：与桌宠重叠的
+            // 系统右键菜单会被桌宠盖住一部分。
             if is_taskbar_or_preview_class(&cls) {
                 if let (Some(pr), Some(cr)) = (&pet_r, &visual_rect(cur)) {
                     if rects_intersect(pr, cr) {
@@ -1901,7 +1911,9 @@ pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
                         obscured = true;
                     }
                 }
-            } else if !is_z_overlay_exempt_class(&cls) {
+            } else if !matches!(cls.as_str(), "Progman" | "WorkerW") {
+                // stash23：开始菜单/输入法候选/溢出托盘等浮层也不再豁免，
+                // 置顶开时一律抬到其上（代价：重叠处会盖住这些浮层）
                 if let (Some(pr), Some(cr)) = (&pet_r, &visual_rect(cur)) {
                     if rects_intersect(pr, cr) {
                         obscured = true;
@@ -1929,10 +1941,12 @@ pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
         cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
         steps += 1;
     }
+    if obscured_fullscreen && !behind_taskbar {
+        return; // 全屏窗压住=让位，不与全屏应用抢层级
+    }
     if lost_topmost || obscured {
-        // 失去 TOPMOST 或真正被全屏窗压住时才 NOTOPMOST->TOPMOST 重申；
         // 被任务栏压住时绝不能先降为 NOTOPMOST（否则会瞬间落到任务栏后面），直接 0ms 节流抬升到 TOPMOST。
-        let need_reassert = lost_topmost || (obscured_fullscreen && !behind_taskbar);
+        let need_reassert = lost_topmost;
         let throttle = if lost_topmost || behind_taskbar { 0 } else { 120 };
         raise_topmost_pair_ex(pet_hwnd, throttle, need_reassert);
     }
@@ -1940,18 +1954,13 @@ pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
 
 /// 切换全屏窗口或刚开启全屏置顶时，立即重申一次 TOPMOST（若已在 TOPMOST 层则不再先降层，防止被任务栏抢压）
 pub fn force_pin_topmost(pet_hwnd: isize) {
+    if shot_editing() || is_pet_monitor_fullscreen(pet_hwnd) {
+        return; // 全屏让位口径不变
+    }
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
-    let mut cur = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
-    let mut steps = 0;
-    while cur != 0 && steps < 32 {
-        if unsafe { IsWindowVisible(cur) } != 0 && !ours(cur) && class_of(cur) == "#32768" {
-            return;
-        }
-        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
-        steps += 1;
-    }
+    // stash23：菜单在上也不让位，任何情况下重申居首
     let lost_topmost = (unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) == 0;
     raise_topmost_pair_ex(pet_hwnd, 0, lost_topmost);
 }
@@ -2055,8 +2064,35 @@ unsafe extern "system" fn z_event_proc(
     }
 }
 
+/// stash23：主动重申所有桌宠层级（抽屉/菜单/预览关闭后调用）。
+/// 事件钩子跳过本进程，前台在本应用窗口间切换时守护不会被触发，
+/// 靠这里补一脚；置顶开走 pin 口径，关走普通口径，截图编辑期让位不变。
+pub fn reassert_pet_layers() {
+    if shot_editing() || !PET_VISIBLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let pin = PIN_TOPMOST.load(Ordering::Relaxed);
+    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
+    for pet in live_pet_hwnds() {
+        if pin {
+            ensure_pin_topmost(pet, None);
+        } else {
+            ensure_above_taskbar_ex(pet, guard, true);
+        }
+    }
+}
+
 /// 通过 WinEventHook 实时监听前台切换、任务栏 Z-order 重排与缩略图弹出，毫秒级保住置顶
 pub fn start_zorder_guard(pet_hwnd: isize, _panel_hwnd: isize) {
+    // stash23 周期自愈：置顶开时每 700ms 复检一次，非全屏任何路径沉底都能自己
+    // 抬回来（本进程菜单/抽屉/面板等事件钩子收不到的情形靠它兜底）。
+    // 只读扫描上方窗口、无遮挡不发 SetWindowPos，游戏时开销可忽略。
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        if PIN_TOPMOST.load(Ordering::Relaxed) {
+            reassert_pet_layers();
+        }
+    });
     PET_HWND.store(pet_hwnd, Ordering::Relaxed);
     register_pet_hwnd(pet_hwnd);
     std::thread::spawn(|| unsafe {

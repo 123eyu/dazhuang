@@ -3,6 +3,7 @@ import { bridge } from './bridge.js';
 import { formatBytes, formatNetRate, sysinfoSampleView, batteryLabel } from './shared/hover_info.js';
 
 const root = document.getElementById('sysinfo-root');
+document.addEventListener('contextmenu', e => e.preventDefault()); // 拦原生菜单缩放（stash23）
 let timer = null;
 let failCount = 0;
 let netNullStreak = 0; // 网络无基线连续帧数：首帧/重开窗显示计算中而非 0

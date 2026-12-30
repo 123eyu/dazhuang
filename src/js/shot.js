@@ -23,7 +23,9 @@ import {
   computeOverlayHintPosition,
   computeTipPosition,
   resolveShotPointerAction,
-  resolveShotCursor
+  resolveShotCursor,
+  shapeSliderValue,
+  withShapeSize
 } from './shared/shot_selection.js';
 
 const view = document.getElementById('view');
@@ -47,6 +49,7 @@ let shapeDrag = null;     // 选中标注拖拽中 { shape, handle, startX, star
 let erasing = false;      // 橡皮擦按住划过逐个删除
 let eraserHoverIdx = -1;  // 橡皮擦悬停高亮的标记索引
 let sizeDragging = false; // 是否正在拖动粗细滑块
+let sizeEdit = null;      // 选中标注滑块调大小会话 { shape, before }，松手记一条撤销
 let loadingShot = false;
 let reloadQueued = false;
 let ioBusy = false;
@@ -136,6 +139,7 @@ function selCssRect() {
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
+document.addEventListener('contextmenu', e => e.preventDefault()); // 拦 WebView2 原生菜单（更多工具/放大缩放，stash23）
 function positionUI(avoidPt = null) {
   const sr = selCssRect();
   const mon = activeMonCssRect(sr, avoidPt);
@@ -147,7 +151,8 @@ function positionUI(avoidPt = null) {
   if (bar) {
     const bw = bar.offsetWidth || 540;
     const bh = bar.offsetHeight || 42;
-    const pos = computeToolbarPosition(sr, { width: bw, height: bh }, mon, avoidPt, 10);
+    const tipReserve = !sr && tip ? (tip.offsetHeight || 28) + 6 : 0;
+    const pos = computeToolbarPosition(sr, { width: bw, height: bh }, mon, avoidPt, 10, tipReserve);
     bar.style.left = pos.left + 'px';
     bar.style.top = pos.top + 'px';
     // CSS 初始 visibility:hidden 防左上角闪烁；首次定位完成才显示
@@ -204,6 +209,7 @@ function setSelected(s) {
   selectedShape = s && shapes.includes(s) ? s : null;
   const btn = document.getElementById('delShape');
   if (btn) btn.disabled = !selectedShape;
+  syncSizeSlider(); // 滑块位置同步到选中元素当前大小；取消选中回到新建默认值
 }
 
 // 选中标注仍在列表中才有效（撤销/橡皮擦删掉后自动失效）
@@ -282,6 +288,7 @@ function performUndo() {
   }
   eraserHoverIdx = -1;
   selShape();
+  syncSizeSlider();
   redraw();
 }
 
@@ -292,17 +299,43 @@ function performRedo() {
   undoStack.push(rec);
   eraserHoverIdx = -1;
   selShape();
+  syncSizeSlider();
   redraw();
 }
 
-function updateSizePreview(showPop = false) {
+// 滑块当前应显示的值：选中标注显示其大小，未选中显示新建默认值（stash24）
+function displaySize() {
+  return selectedShape && shapes.includes(selectedShape)
+    ? shapeSliderValue(selectedShape)
+    : size;
+}
+
+function syncSizeSlider(showPop = false) {
+  const input = document.getElementById('size');
+  if (input) input.value = String(displaySize());
+  updateSizePreview(showPop);
+}
+
+// 一次滑块拖动（或键盘一格）结束：大小真变了才记一条撤销，可 Ctrl+Z 回退
+function commitSizeEdit() {
+  if (!sizeEdit) return;
+  const { shape: s, before } = sizeEdit;
+  sizeEdit = null;
+  if (shapes.includes(s) && !shapesEqual(before, s)) {
+    undoStack.push({ op: 'transform', shape: s, before, after: snapshotShape(s) });
+    redoStack = [];
+  }
+  scheduleRedraw(); // 马赛克精确重采样
+}
+
+function updateSizePreview(showPop = false, dispVal = displaySize()) {
   const dot = document.getElementById('sizeDot');
   const val = document.getElementById('sizeVal');
   const pop = document.getElementById('sizePop');
   const popDot = document.getElementById('sizePopDot');
   const popVal = document.getElementById('sizePopVal');
-  const inlineDia = Math.max(4, Math.min(16, Math.round(size * 0.7 + 2)));
-  const realDia = Math.max(2, Math.min(24, Math.round(size)));
+  const inlineDia = Math.max(4, Math.min(16, Math.round(dispVal * 0.7 + 2)));
+  const realDia = Math.max(2, Math.min(24, Math.round(dispVal)));
   if (dot) {
     dot.style.width = inlineDia + 'px';
     dot.style.height = inlineDia + 'px';
@@ -347,6 +380,8 @@ async function loadShot() {
       redoStack = [];
       selectedShape = null;
       shapeDrag = null;
+      sizeEdit = null;
+      syncSizeSlider();
       const delBtn = document.getElementById('delShape');
       if (delBtn) delBtn.disabled = true;
       sel = null;
@@ -521,7 +556,8 @@ function redraw() {
   ctx.drawImage(base, 0, 0);
   for (let i = 0; i < shapes.length; i++) {
     // 拖拽中的马赛克按预览节流重采样（60ms），松手后 redraw 精确重算
-    drawShape(ctx, shapes[i], 0, 0, !!(shapeDrag && shapes[i] === shapeDrag.shape));
+    drawShape(ctx, shapes[i], 0, 0, !!((shapeDrag && shapes[i] === shapeDrag.shape)
+      || (sizeDragging && shapes[i] === selectedShape)));
     if (tool === 'eraser' && i === eraserHoverIdx) {
       const b = shapeBounds(shapes[i], dpr, measureTextWidth);
       if (b) {
@@ -880,15 +916,29 @@ document.getElementById('color').addEventListener('input', e => {
 const sizeInput = document.getElementById('size');
 if (sizeInput) {
   sizeInput.addEventListener('input', e => {
-    size = Number(e.target.value) || 4;
-    updateSizePreview(true);
+    const v = Number(e.target.value) || 4;
+    const picked = selShape();
+    if (picked) {
+      // 选中标注：实时改选中元素大小（箭头粗细+头、文字字号、马赛克格子、
+      // 矩形边框、画笔线宽），不取消选中、不新建、不动新建默认值
+      if (!sizeEdit || sizeEdit.shape !== picked) {
+        sizeEdit = { shape: picked, before: snapshotShape(picked) };
+      }
+      Object.assign(picked, withShapeSize(picked, v));
+      updateSizePreview(true, v);
+      scheduleRedraw();
+    } else {
+      size = v; // 未选中：仍调新建标注默认大小
+      updateSizePreview(true, v);
+    }
   });
+  sizeInput.addEventListener('change', commitSizeEdit);
   sizeInput.addEventListener('pointerenter', () => updateSizePreview(true));
   sizeInput.addEventListener('pointerdown', () => { sizeDragging = true; updateSizePreview(true); });
   sizeInput.addEventListener('pointerleave', () => { if (!sizeDragging) updateSizePreview(false); });
-  sizeInput.addEventListener('blur', () => { sizeDragging = false; updateSizePreview(false); });
+  sizeInput.addEventListener('blur', () => { sizeDragging = false; commitSizeEdit(); updateSizePreview(false); });
   window.addEventListener('pointerup', () => {
-    if (sizeDragging) { sizeDragging = false; updateSizePreview(false); }
+    if (sizeDragging) { sizeDragging = false; commitSizeEdit(); updateSizePreview(false); }
   });
 }
 updateSizePreview(false);

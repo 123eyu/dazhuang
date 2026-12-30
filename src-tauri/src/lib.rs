@@ -52,6 +52,7 @@ mod platform {
     pub fn set_dock_target(_pet_hwnd: isize, _target_hwnd: isize) {}
     pub fn clear_dock_targets() {}
     pub fn force_pin_topmost(_hwnd: isize) {}
+    pub fn reassert_pet_layers() {}
     pub fn demote_from_topmost(_hwnd: isize) {}
     pub fn rbutton_down() -> bool { false }
     pub fn bring_window_to_front(_hwnd: isize) {}
@@ -4369,6 +4370,16 @@ fn close_stash_drawer(app: &AppHandle) {
         let st = app.state::<AppState>();
         st.stash_drawer_open.store(false, Ordering::SeqCst);
         st.stash_drawer_gen.fetch_add(1, Ordering::SeqCst);
+    }
+    // stash23：抽屉/预览/右键菜单之后桌宠不置顶——关闭时主动重申层级
+    // （立即+180ms 两次，盖住焦点洗牌后的延迟重排）
+    #[cfg(windows)]
+    {
+        platform::reassert_pet_layers();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(180));
+            platform::reassert_pet_layers();
+        });
     }
     if let Some(w) = app.get_webview_window("stash") {
         if w.is_visible().unwrap_or(false) {

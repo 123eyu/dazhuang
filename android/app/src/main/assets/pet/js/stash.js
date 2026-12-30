@@ -315,6 +315,16 @@ function bind() {
   });
 }
 
+// stash23：拦 WebView2 原生右键菜单（更多工具→放大是页面缩放，会把抽屉
+// 布局撑坏且之后桌宠沉底）；右键图片条目=放大查看，与 🔍 同口径抽屉内看大图
+root.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const el = e.target.closest && e.target.closest('[data-id]');
+  if (!el || preview) return;
+  const it = items.find(x => x.id === el.dataset.id);
+  if (it && it.kind === 'image') openPreview(it);
+});
+
 document.addEventListener('keydown', e => {
   const list = visible();
   if (preview) {

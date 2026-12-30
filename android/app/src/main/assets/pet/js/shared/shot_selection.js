@@ -364,6 +364,43 @@ export function transformShape(orig, b0, b1) {
   return s;
 }
 
+// ---- 选中标注滑块调大小（stash24）----
+// 工具栏滑块（2~24）语义：未选中时是新建标注默认粗细；选中标注时实时改
+// 选中元素大小——箭头/矩形/画笔改线宽（箭头头随 size 等比，见 drawShape
+// head=max(10,size*4)），马赛克改格子大小（cell=size*3），文字改字号
+// （fontPx=max(14,size*5)，与新建文字推导一致）。几何范围不变，改范围仍拖角。
+export const SHAPE_SIZE_MIN = 2;
+export const SHAPE_SIZE_MAX = 24;
+
+function clampShapeSize(v) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return 4;
+  return Math.max(SHAPE_SIZE_MIN, Math.min(SHAPE_SIZE_MAX, n));
+}
+
+// 选中标注时滑块应显示的值：文字按当前字号反推（拖角缩放过的也对得上，
+// 超出滑块范围钳到端点），其余取 size 本身。
+export function shapeSliderValue(s) {
+  if (!s) return 4;
+  if (s.type === 'text') {
+    const base = Number.isFinite(s.fontPx) && s.fontPx > 0
+      ? s.fontPx
+      : Math.max(14, (s.size || 4) * 5);
+    return clampShapeSize(base <= 14 ? SHAPE_SIZE_MIN : base / 5);
+  }
+  return clampShapeSize(s.size || 4);
+}
+
+// 把滑块值应用到标注，返回新对象（不改 orig）；文字同步写 fontPx，
+// 绘制/包围盒/导出统一走 textFontPx，所见与导出一致。
+export function withShapeSize(s, v) {
+  const c = snapshotShape(s);
+  if (!c) return c;
+  c.size = clampShapeSize(v);
+  if (c.type === 'text') c.fontPx = Math.max(14, c.size * 5);
+  return c;
+}
+
 // 马赛克采样区域（物理像素，取整并钳制到画布）：编辑渲染与导出合成共用，
 // 移动/缩放后采样区域随标注几何走，不残留旧位置像素。
 export function mosaicRegion(s, maxW, maxH) {
@@ -402,7 +439,7 @@ export function monitorWorkRect(monRectCss) {
  * - avoidPt（鼠标位置）不参与定位：鼠标逼近工具栏不触发跳上方，
  *   拖动中位置只由选区矩形决定。参数保留兼容调用方。
  */
-export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt = null, gap = 10) {
+export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt = null, gap = 10, reserveBelow = 0) {
   const margin = 8;
   const bw = Math.max(1, Number(barSize && barSize.width) || 460);
   const bh = Math.max(1, Number(barSize && barSize.height) || 44);
@@ -415,9 +452,12 @@ export function computeToolbarPosition(selRectCss, barSize, monRectCss, avoidPt 
   const clampX = x => Math.round(Math.max(minX, Math.min(maxX, x)));
   const clampY = y => Math.round(Math.max(minY, Math.min(maxY, y)));
   if (!selRectCss || !(selRectCss.width > 0) || !(selRectCss.height > 0)) {
+    // stash23：无选区时工具栏上移给帮助栏留位（reserveBelow=帮助栏高+间隔），
+    // 帮助栏始终紧贴工具栏下方，与有选区时同效果，不再翻到工具栏上方
+    const reserve = Number.isFinite(reserveBelow) ? Math.max(0, reserveBelow) : 0;
     return {
       left: clampX(bounds.left + (bounds.width - bw) * 0.5),
-      top: clampY(bounds.top + bounds.height - bh - 12),
+      top: clampY(bounds.top + bounds.height - bh - 12 - reserve),
       slot: 'default-bottom'
     };
   }
