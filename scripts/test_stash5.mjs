@@ -26,7 +26,7 @@ ok(interact.indexOf('贴边偷看') < thr, '贴边偷看仍在开关区');
 
 // 3 截图区在暂存页最上方（第一个 section）
 ok(stash.indexOf('section-title">截图') < stash.indexOf('section-title">暂存箱'), '截图区在暂存箱区之前');
-ok(stash.indexOf('section-title">截图') < stash.indexOf('section-title">已暂存'), '截图区在已暂存之前');
+ok(stash.indexOf('section-title">截图') < stash.indexOf('>已暂存 <span id="stash-count"'), '截图区在已暂存之前');
 ok(cnt(stash, /label">启用截图功能</g) === 1, '启用截图恰好一份');
 
 // 4 性能/开发者模式 → 系统与配置，恰好一份（双端共用段）

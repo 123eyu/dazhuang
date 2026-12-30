@@ -697,6 +697,9 @@ static PET_HWNDS: OnceLock<std::sync::Mutex<Vec<isize>>> = OnceLock::new();
 static FX_HWND: AtomicIsize = AtomicIsize::new(0);
 static SOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHOT_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 截图编辑进行中（stash17）：spawn_follow 据此真跳过（fg 判定拿不到自家窗，
+/// stash16 的 is_shot_hwnd 跳过是死代码）；桌宠保持在编辑窗之上可见。
+static SHOT_EDITING: AtomicBool = AtomicBool::new(false);
 /// 钉图/暂存抽屉/系统信息窗等辅助置顶窗：桌宠守护抬升后必须把它们重新抬回桌宠之上，
 /// 否则守护一抬桌宠就把它们盖住（stash5 Z 序审计 P1）。
 static AUX_TOPMOST: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
@@ -1355,6 +1358,20 @@ pub fn set_shot_hwnd(hwnd: isize) {
     SHOT_HWND.store(hwnd, Ordering::Relaxed);
 }
 
+/// 前台窗是否为自家截图编辑窗：它铺满虚拟屏幕、无标题栏，会被误判
+/// 全屏前台程序，触发桌宠自动隐藏/吸附跟随，截图保持中途丢失（stash16）。
+pub fn is_shot_hwnd(hwnd: isize) -> bool {
+    hwnd != 0 && hwnd == SHOT_HWND.load(Ordering::Relaxed)
+}
+
+pub fn set_shot_editing(on: bool) {
+    SHOT_EDITING.store(on, Ordering::SeqCst);
+}
+
+pub fn shot_editing() -> bool {
+    SHOT_EDITING.load(Ordering::SeqCst)
+}
+
 /// 延迟重申专用：只抬 TOPMOST 层级，不带 SHOWWINDOW，绝不复活已隐藏窗口。
 pub fn reassert_topmost_no_show(hwnd: isize) {
     if hwnd == 0 { return; }
@@ -1487,7 +1504,9 @@ fn place_just_above(pet_hwnd: isize, target_hwnd: isize) -> bool {
         for overlay in [
             SOCK_HWND.load(Ordering::Relaxed),
             FX_HWND.load(Ordering::Relaxed),
-            SHOT_HWND.load(Ordering::Relaxed),
+            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
+            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
+            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
         ] {
             if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
                 sync_window_topmost(overlay);
@@ -1730,7 +1749,9 @@ fn raise_normal_layer(pet_hwnd: isize, insert_after: isize, has_topmost: bool) {
         for overlay in [
             SOCK_HWND.load(Ordering::Relaxed),
             FX_HWND.load(Ordering::Relaxed),
-            SHOT_HWND.load(Ordering::Relaxed),
+            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
+            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
+            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
         ] {
             if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
                 sync_window_topmost(overlay);
@@ -1741,6 +1762,13 @@ fn raise_normal_layer(pet_hwnd: isize, insert_after: isize, has_topmost: bool) {
 }
 
 fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
+    // stash18: 截图编辑期守护整体让位。编辑窗是 TOPMOST、主桌宠被抬到
+    // 其上保持拍照动作；关全屏置顶时守护会把桌宠降回普通层沉到编辑窗
+    // 之下，肉眼只剩抓屏图里冻住的拍照前动作（kaiwen 实机：瞬间切了、
+    // 还没拖拽选取就「变回」待机）。关窗后下一轮自动恢复层级口径。
+    if shot_editing() {
+        return;
+    }
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
@@ -1959,7 +1987,9 @@ fn raise_topmost_pair_ex(pet_hwnd: isize, throttle_ms: u64, reassert: bool) {
         for overlay in [
             SOCK_HWND.load(Ordering::Relaxed),
             FX_HWND.load(Ordering::Relaxed),
-            SHOT_HWND.load(Ordering::Relaxed),
+            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
+            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
+            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
         ] {
             if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
                 sync_window_topmost(overlay);
@@ -3772,4 +3802,231 @@ mod drag_out {
 
 pub fn drag_out_files(paths: &[PathBuf]) -> Result<bool, String> {
     drag_out::drag_out_files(paths)
+}
+
+// ---------- 暂存拖入（stash14）：Rust 原生 IDropTarget 接 CF_HDROP ----------
+// 此前拖入全靠 Tauri/WebView2 的 tauri://drag-drop 事件：像素穿透切换
+// WS_EX_TRANSPARENT 的时机与 OLE 目标命中竞态，提示能出（像素轮询通）
+// 但落点事件三版都没到 JS。现直接在桌宠父窗+全部子窗（WebView2 子窗
+// 盖满窗口，目标必须注册在它身上）RegisterDragDrop，Drop 时解析
+// CF_HDROP 文件清单回调上层入箱，不依赖 WebView 事件。
+// 代价：桌宠窗的 HTML5 拖放被原生目标接管（该窗本就只用文件拖入）。
+mod drop_in {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Guid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
+    const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    const IID_IDROPTARGET: Guid = Guid { d1: 0x0000_0122, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+    const S_OK: i32 = 0;
+    const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+    const CF_HDROP: u16 = 15;
+    const TYMED_HGLOBAL: u32 = 1;
+    const DVASPECT_CONTENT: u32 = 1;
+    const DROPEFFECT_NONE: u32 = 0;
+    const DROPEFFECT_COPY: u32 = 1;
+
+    #[repr(C)]
+    struct FormatEtc { cf_format: u16, ptd: *mut c_void, dw_aspect: u32, lindex: i32, tymed: u32 }
+    #[repr(C)]
+    struct StgMedium { tymed: u32, h_global: isize, p_unk_for_release: *mut c_void }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PointL { x: i32, y: i32 }
+
+    pub type DropCallback = fn(&str, &str, &[String]);
+    static CALLBACK: Mutex<Option<DropCallback>> = Mutex::new(None);
+    /// 已注册目标对象指针（进程级保活，窗口销毁不回收——数量有界：每只桌宠几个）
+    static TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    pub fn set_callback(cb: DropCallback) {
+        if let Ok(mut g) = CALLBACK.lock() { *g = Some(cb); }
+    }
+    fn fire(phase: &str, label: &str, paths: &[String]) {
+        let cb = CALLBACK.lock().ok().and_then(|g| *g);
+        if let Some(cb) = cb { cb(phase, label, paths); }
+    }
+
+    type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type RefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    #[repr(C)]
+    struct DropTargetVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: RefFn,
+        release: RefFn,
+        drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, PointL, *mut u32) -> i32,
+        drag_over: unsafe extern "system" fn(*mut c_void, u32, PointL, *mut u32) -> i32,
+        drag_leave: unsafe extern "system" fn(*mut c_void) -> i32,
+        drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, PointL, *mut u32) -> i32,
+    }
+    #[repr(C)]
+    struct DropTarget {
+        vtbl: *const DropTargetVtbl,
+        refs: AtomicU32,
+        label: String,
+        has_hdrop: std::sync::atomic::AtomicBool,
+    }
+
+    extern "system" {
+        fn OleInitialize(pv: *mut c_void) -> i32;
+        fn RegisterDragDrop(hwnd: isize, target: *mut c_void) -> i32;
+        fn RevokeDragDrop(hwnd: isize) -> i32;
+        fn EnumChildWindows(parent: isize, cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn DragQueryFileW(hdrop: isize, index: u32, buf: *mut u16, cch: u32) -> u32;
+        fn ReleaseStgMedium(medium: *mut StgMedium);
+    }
+
+    unsafe extern "system" fn qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+        if out.is_null() || iid.is_null() { return E_NOINTERFACE; }
+        if *iid == IID_IUNKNOWN || *iid == IID_IDROPTARGET {
+            let obj = &*(this as *const DropTarget);
+            obj.refs.fetch_add(1, Ordering::SeqCst);
+            *out = this;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let obj = &*(this as *const DropTarget);
+        obj.refs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // 对象进程级保活（TARGETS 持有），Release 只减计数不释放，
+        // 避免窗口销毁后 OLE 仍回调悬空指针
+        let obj = &*(this as *const DropTarget);
+        obj.refs.fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
+    }
+
+    /// IDataObject::QueryGetData(CF_HDROP) —— vtbl 第 5 槽（0 起）
+    unsafe fn data_has_hdrop(data: *mut c_void) -> bool {
+        if data.is_null() { return false; }
+        let vtbl = *(data as *const *const usize);
+        let query_get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc) -> i32 =
+            std::mem::transmute(*vtbl.add(5));
+        let fmt = FormatEtc {
+            cf_format: CF_HDROP, ptd: std::ptr::null_mut(),
+            dw_aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL,
+        };
+        query_get_data(data, &fmt) == S_OK
+    }
+    /// IDataObject::GetData(CF_HDROP) 解析文件清单 —— vtbl 第 3 槽
+    unsafe fn data_paths(data: *mut c_void) -> Vec<String> {
+        let mut out = Vec::new();
+        if data.is_null() { return out; }
+        let vtbl = *(data as *const *const usize);
+        let get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut StgMedium) -> i32 =
+            std::mem::transmute(*vtbl.add(3));
+        let fmt = FormatEtc {
+            cf_format: CF_HDROP, ptd: std::ptr::null_mut(),
+            dw_aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL,
+        };
+        let mut medium = StgMedium { tymed: 0, h_global: 0, p_unk_for_release: std::ptr::null_mut() };
+        if get_data(data, &fmt, &mut medium) != S_OK || medium.h_global == 0 {
+            return out;
+        }
+        let count = DragQueryFileW(medium.h_global, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+        for i in 0..count {
+            let len = DragQueryFileW(medium.h_global, i, std::ptr::null_mut(), 0);
+            if len == 0 { continue; }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let got = DragQueryFileW(medium.h_global, i, buf.as_mut_ptr(), len + 1);
+            if got > 0 {
+                out.push(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        out
+    }
+
+    unsafe extern "system" fn drag_enter(this: *mut c_void, data: *mut c_void, _keys: u32, _pt: PointL, effect: *mut u32) -> i32 {
+        let obj = &*(this as *const DropTarget);
+        let has = data_has_hdrop(data);
+        obj.has_hdrop.store(has, Ordering::SeqCst);
+        if !effect.is_null() {
+            *effect = if has { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        }
+        fire(if has { "enter" } else { "enter-no-hdrop" }, &obj.label, &[]);
+        S_OK
+    }
+    unsafe extern "system" fn drag_over(this: *mut c_void, _keys: u32, _pt: PointL, effect: *mut u32) -> i32 {
+        let obj = &*(this as *const DropTarget);
+        if !effect.is_null() {
+            *effect = if obj.has_hdrop.load(Ordering::SeqCst) { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        }
+        S_OK
+    }
+    unsafe extern "system" fn drag_leave(this: *mut c_void) -> i32 {
+        let obj = &*(this as *const DropTarget);
+        obj.has_hdrop.store(false, Ordering::SeqCst);
+        fire("leave", &obj.label, &[]);
+        S_OK
+    }
+    unsafe extern "system" fn drop_cb(this: *mut c_void, data: *mut c_void, _keys: u32, _pt: PointL, effect: *mut u32) -> i32 {
+        let obj = &*(this as *const DropTarget);
+        let paths = data_paths(data);
+        obj.has_hdrop.store(false, Ordering::SeqCst);
+        if !effect.is_null() {
+            *effect = if paths.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+        }
+        fire("drop", &obj.label, &paths);
+        S_OK
+    }
+
+    static VTBL: DropTargetVtbl = DropTargetVtbl {
+        query_interface: qi, add_ref, release,
+        drag_enter, drag_over, drag_leave, drop: drop_cb,
+    };
+
+    extern "system" fn collect_child(hwnd: isize, lparam: isize) -> i32 {
+        let list = unsafe { &mut *(lparam as *mut Vec<isize>) };
+        list.push(hwnd);
+        1
+    }
+
+    /// 在桌宠父窗+全部子窗注册原生拖放目标；返回诊断串（注册了几个、失败 hr）。
+    /// 必须在窗口所属 UI 线程调用。
+    pub fn register(hwnd: isize, label: &str) -> String {
+        if hwnd == 0 { return "hwnd=0".into(); }
+        unsafe {
+            let hr = OleInitialize(std::ptr::null_mut());
+            if hr < 0 { return format!("OleInitialize hr={hr:#x}"); }
+            let mut wins = vec![hwnd];
+            let mut children: Vec<isize> = Vec::new();
+            EnumChildWindows(hwnd, collect_child, &mut children as *mut Vec<isize> as isize);
+            wins.extend(children.iter().copied());
+            let mut ok = 0usize;
+            let mut fails: Vec<String> = Vec::new();
+            for w in &wins {
+                let obj = Box::into_raw(Box::new(DropTarget {
+                    vtbl: &VTBL,
+                    refs: AtomicU32::new(1),
+                    label: label.to_string(),
+                    has_hdrop: std::sync::atomic::AtomicBool::new(false),
+                })) as *mut c_void;
+                // 先撤销 WebView2/Tauri 原目标，再注册我们的（同窗只能一个）
+                RevokeDragDrop(*w);
+                let hr = RegisterDragDrop(*w, obj);
+                if hr == S_OK {
+                    ok += 1;
+                    if let Ok(mut g) = TARGETS.lock() { g.push(obj as usize); }
+                } else {
+                    fails.push(format!("{w:#x}:{hr:#x}"));
+                    drop(Box::from_raw(obj as *mut DropTarget));
+                }
+            }
+            format!("wins={} ok={} fails=[{}]", wins.len(), ok, fails.join(","))
+        }
+    }
+}
+
+pub fn set_drop_callback(cb: drop_in::DropCallback) {
+    drop_in::set_callback(cb);
+}
+pub fn register_drop_target(hwnd: isize, label: &str) -> String {
+    drop_in::register(hwnd, label)
 }

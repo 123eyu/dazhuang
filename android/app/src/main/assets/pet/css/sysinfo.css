@@ -1,6 +1,6 @@
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:transparent;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
-#sysinfo-root{height:100%;padding:6px}
-.card{height:100%;display:flex;flex-direction:column;background:rgba(17,24,39,.94);color:#e5e7eb;border:1px solid rgba(125,211,252,.45);border-radius:14px;box-shadow:0 10px 32px rgba(0,0,0,.45);overflow:hidden}
+#sysinfo-root{height:100%;padding:0}/* stash18: 卡片贴窗边，边缘外完全透明无边条 */
+.card{height:100%;display:flex;flex-direction:column;background:rgba(17,24,39,.94);color:#e5e7eb;border:1px solid rgba(125,211,252,.45);border-radius:14px;overflow:hidden}
 .head{padding:10px 14px 6px;font-weight:700;font-size:14px;color:#7dd3fc}
 .body{flex:1;overflow-y:auto;padding:4px 14px 12px;font-size:12.5px;line-height:1.55}
 .body::-webkit-scrollbar{width:8px}.body::-webkit-scrollbar-thumb{background:rgba(125,211,252,.4);border-radius:4px}

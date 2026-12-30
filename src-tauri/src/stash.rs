@@ -49,11 +49,81 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn stash_dir(cfg_path: &Path) -> PathBuf {
+/// 用户自设存储位置（pet.ini stash_dir，stash15）；None = 默认 pet.ini 同目录 stash/。
+/// 密码本 vault.dat 不随此迁移，仍在 pet.ini 同目录。
+static DIR_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+pub fn set_dir_override(dir: Option<PathBuf>) {
+    let m = DIR_OVERRIDE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut v) = m.lock() {
+        *v = dir.filter(|d| !d.as_os_str().is_empty());
+    }
+}
+
+pub fn default_stash_dir(cfg_path: &Path) -> PathBuf {
     cfg_path
         .parent()
         .map(|d| d.join("stash"))
         .unwrap_or_else(|| PathBuf::from("stash"))
+}
+
+pub fn stash_dir(cfg_path: &Path) -> PathBuf {
+    if let Some(m) = DIR_OVERRIDE.get() {
+        if let Ok(v) = m.lock() {
+            if let Some(d) = &*v {
+                return d.clone();
+            }
+        }
+    }
+    default_stash_dir(cfg_path)
+}
+
+/// 切换存储位置（stash15）：目标已有 index.json 就直接切换到那份数据；
+/// 目标为空则把现有条目文件（索引+图片+缩略图）复制过去再切换。
+/// 原目录文件一律保留不删，任何一步失败不切换、不丢数据。
+/// 全程持锁，剪贴板监听/拖入不会在迁移中途写进旧目录。
+/// 返回 (生效目录, 给用户看的说明)。
+pub fn migrate_dir(
+    cfg_path: &Path,
+    target: Option<PathBuf>,
+) -> Result<(PathBuf, String), String> {
+    let _g = lock();
+    let cur = stash_dir(cfg_path);
+    let dest = target.clone().unwrap_or_else(|| default_stash_dir(cfg_path));
+    if dest == cur {
+        set_dir_override(target);
+        return Ok((dest, "存储位置未变化".into()));
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| format!("无法创建目录 {}：{e}", dest.display()))?;
+    // 可写性探针：桌面等位置可能被安全软件拦，先确认能写再迁移/切换
+    let probe = dest.join(".dazhuang-write-probe");
+    std::fs::write(&probe, b"ok").map_err(|e| format!("目录不可写 {}：{e}", dest.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    let note = if dest.join("index.json").is_file() {
+        "目标目录已有暂存数据，已切换到该目录（原目录文件保留）".to_string()
+    } else {
+        let mut copied = 0usize;
+        if cur.is_dir() {
+            let rd = std::fs::read_dir(&cur).map_err(|e| e.to_string())?;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue; // dragout/ 等子目录不迁
+                }
+                let name = entry.file_name();
+                std::fs::copy(&p, dest.join(&name))
+                    .map_err(|e| format!("迁移 {} 失败：{e}（未切换，原数据完好）", name.to_string_lossy()))?;
+                copied += 1;
+            }
+        }
+        if copied > 0 {
+            format!("现有条目已迁移到新位置（{copied} 个文件，原目录保留作备份）")
+        } else {
+            "已切换到新位置，新入箱条目存到这里".to_string()
+        }
+    };
+    set_dir_override(target);
+    Ok((dest, note))
 }
 
 fn now_ms() -> i64 {
@@ -280,7 +350,8 @@ pub fn add_image_rgba(
     Ok(AddResult::New(item))
 }
 
-/// 拖入图片文件：png/jpg/bmp/gif 解码后统一存 PNG（gif 取首帧；复制回剪贴板走 RGBA）。
+/// 拖入图片文件：png/jpg/bmp/gif/webp 解码后统一存 PNG（gif/webp 动画取首帧；
+/// 复制回剪贴板/拖出/直达粘贴都走存好的 PNG，与其他格式同口径）。
 pub fn add_image_file(
     cfg_path: &Path,
     path: &Path,
@@ -292,8 +363,8 @@ pub fn add_image_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if !["png", "jpg", "jpeg", "bmp", "gif"].contains(&ext.as_str()) {
-        return Err(format!("不支持的图片格式 .{ext}（支持 png/jpg/bmp/gif）"));
+    if !["png", "jpg", "jpeg", "bmp", "gif", "webp"].contains(&ext.as_str()) {
+        return Err(format!("不支持的图片格式 .{ext}（支持 png/jpg/bmp/gif/webp）"));
     }
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > 32 * 1024 * 1024 {

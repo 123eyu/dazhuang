@@ -14,24 +14,17 @@ const petMain = read('src/js/pet/main.js');
 ok(!petMain.includes("document.body.style.outline"), '拖图不再画虚线框');
 ok(petMain.includes('松开存到暂存区') && petMain.includes('dropBadgePos'),
   '提示气泡保留并按脑袋锚点定位');
-ok(petMain.includes('engine.eyeTopAnchorNorm'), '气泡锚点与台词气泡同源（眼框正上方）');
+ok(petMain.includes('visibleAnchorRect') && petMain.includes('currentVisibleBox()'), '气泡贴可见像素盒（stash14 口径）');
 ok(petMain.includes('setInterval(placeDropBadge, 120)'),
   '提示期间低频跟随头部，关提示清定时器');
 {
-  // 侧卧头在右下：气泡居中在头上方且不溢出窗口
+  // stash14 口径：气泡紧贴可见盒顶边上方、居中于可见盒
   const pos = dropBadgePos({
-    anchorNx: 0.85, anchorNy: 0.8, W: 452, headroom: 220, petH: 556, dpr: 2,
+    rect: { x: 120, y: 380, w: 90, h: 70 }, layW: 226, layH: 460,
     badgeW: 110, badgeH: 24, winW: 226, winH: 460,
   });
+  ok(Math.abs(pos.top - (380 - 24 - 4)) < 0.01, '气泡底边紧贴可见盒顶边上方 4px');
   ok(pos.left + 110 <= 226 && pos.left >= 2, '气泡水平钳制在窗口内');
-  const headTopCss = (220 + 0.8 * 556) / 2;
-  ok(pos.top + 24 <= headTopCss, '气泡在脑袋上方不压头');
-  const pos2 = dropBadgePos({
-    anchorNx: 0.5, anchorNy: 0.1, W: 226, headroom: 110, petH: 278, dpr: 1,
-    badgeW: 110, badgeH: 24, winW: 226, winH: 460,
-  });
-  ok(Math.abs(pos2.left - (113 - 55)) < 0.01, '头居中时气泡居中');
-  ok(pos2.top >= 2, '头贴顶时气泡不溢出上边');
 }
 
 // ── 2. 取消穿透提前到窗口矩形，提示仍只认可见像素 ──
@@ -39,7 +32,7 @@ ok(/let drop_hover = lbtn\s*\n\s*&& !held_inside\s*\n\s*&& opaque/.test(lib),
   '提示只在可见像素（stash12 口径不变）');
 ok(/let drop_arm = lbtn\s*\n\s*&& !held_inside\s*\n\s*&& inside/.test(lib),
   '取消穿透提前到进入窗口矩形，给 OLE 注册留移动距离（stash13 根因修复）');
-ok(lib.includes('let ignore = if drop_arm {'), 'drop_arm 期间不穿透，OLE 能选中桌宠');
+ok(lib.includes('} else if drop_arm {'), 'drop_arm 期间不穿透，OLE 能选中桌宠');
 ok(petMain.includes('dropInAccept({'), '落点按提示状态把关');
 
 // ── 3. 真实顺序序列：进入可见区→提示→松手→入箱；透明区→无提示→松手不入 ──

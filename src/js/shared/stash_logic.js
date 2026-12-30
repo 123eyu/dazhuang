@@ -261,21 +261,21 @@ export function dropInAccept({ badgeOn, badgeOffAtMs, nowMs, graceMs = 350 } = {
   return now - off >= 0 && now - off <= graceMs;
 }
 
-/** 拖图提示气泡定位（stash13）：无虚线框，气泡居中在脑袋锚点正上方。
- * 输入为画布设备像素口径（与 engine.eyeTopAnchorNorm 同源），
- * 输出 CSS 像素 left/top，钳制在窗口内不溢出。 */
-export function dropBadgePos({ anchorNx, anchorNy, W, headroom, petH, dpr, badgeW, badgeH, winW, winH } = {}) {
-  const scale = Number(dpr) > 0 ? Number(dpr) : 1;
-  const nx = Math.min(1, Math.max(0, Number(anchorNx) || 0));
-  const ny = Math.min(1, Math.max(0, Number(anchorNy) || 0));
-  const ax = (nx * (Number(W) || 0)) / scale;
-  const ay = ((Number(headroom) || 0) + ny * (Number(petH) || 0)) / scale;
+/** 拖图提示气泡定位（stash14）：紧贴人物可见像素盒正上方几像素。
+ * rect 为可见盒在窗口逻辑坐标的矩形（visibleAnchorRect win=0 同口径），
+ * layW/layH 为逻辑窗口尺寸，winW/winH 为 CSS 视口尺寸（换算 cssK 补偿）。
+ * 气泡底边贴可见盒顶边上方 gap 像素、水平居中于可见盒，钳制窗口内。 */
+export function dropBadgePos({ rect, layW, layH, badgeW, badgeH, winW, winH, gap = 4 } = {}) {
   const bw = Math.max(0, Number(badgeW) || 0);
   const bh = Math.max(0, Number(badgeH) || 0);
+  const sx = layW > 0 && winW > 0 ? winW / layW : 1;
+  const sy = layH > 0 && winH > 0 ? winH / layH : 1;
+  const cx = rect ? (rect.x + rect.w / 2) * sx : (winW || 0) / 2;
+  const topEdge = rect ? rect.y * sy : bh + gap + 2;
   const maxLeft = Math.max(2, (Number(winW) || 0) - bw - 2);
   const maxTop = Math.max(2, (Number(winH) || 0) - bh - 2);
   return {
-    left: Math.min(maxLeft, Math.max(2, ax - bw / 2)),
-    top: Math.min(maxTop, Math.max(2, ay - bh - 8)),
+    left: Math.min(maxLeft, Math.max(2, cx - bw / 2)),
+    top: Math.min(maxTop, Math.max(2, topEdge - bh - gap)),
   };
 }

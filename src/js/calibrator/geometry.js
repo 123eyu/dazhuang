@@ -107,7 +107,8 @@ function microRegionsOfRaw(cfg) {
           period: clampPeriod(Number.isFinite(r.period) ? r.period : cfg.period),
           angle: Number.isFinite(Number(r.angle)) ? Number(r.angle) : 0, box: r.box.slice() };
         if (isMicroFxMode(mode) && typeof r.alwaysOn === 'boolean') out.alwaysOn = r.alwaysOn;
-        if (isMicroFxMode(mode) && isFxTrigger(r.trigger)) out.trigger = r.trigger;
+        // 已知触发原样保留；未知触发值（新版/手改包）不清掉，往返保存不丢（stash16）
+        if (isMicroFxMode(mode) && typeof r.trigger === 'string' && r.trigger) out.trigger = r.trigger;
         if (r.defaultFx === true) out.defaultFx = true; // 默认泪珠实化标记须往返保留，才能区分未编辑默认与用户真配置
         return out;
       });
@@ -593,9 +594,12 @@ export function applyMicroInputs(scope = 'all') {
         // 触发下拉为正本；换特效类型时给新类型合理默认；常开勾选与下拉双向同步
         if (modeChanged) reg.trigger = defaultFxTrigger(reg.mode);
         else if ($('fxTrigger') && isFxTrigger($('fxTrigger').value)) reg.trigger = $('fxTrigger').value;
-        else if (!isFxTrigger(reg.trigger)) reg.trigger = resolveFxTrigger(reg);
+        // 未知触发值下拉无对应选项（value 为空）：改幅度/周期等不覆盖清掉（stash16）
+        else if (!isFxTrigger(reg.trigger) && !(typeof reg.trigger === 'string' && reg.trigger)) reg.trigger = resolveFxTrigger(reg);
         // 常开勾选与下拉不一致只可能来自勾选切换，以勾选为准
-        if (!modeChanged && $('chkMicroAlwaysOn').checked && reg.trigger !== 'always') reg.trigger = 'always';
+        // 未知触发不被常开勾选的回填值覆盖（勾选切换会先把下拉设为 always 走上一分支）
+        if (!modeChanged && $('chkMicroAlwaysOn').checked && reg.trigger !== 'always'
+          && isFxTrigger(reg.trigger)) reg.trigger = 'always';
         reg.alwaysOn = reg.trigger === 'always';
         if ($('fxTrigger')) $('fxTrigger').value = reg.trigger;
         $('chkMicroAlwaysOn').checked = reg.alwaysOn;

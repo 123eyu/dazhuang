@@ -471,6 +471,8 @@ export const DEFAULTS = {
     stash_enabled: 1, stash_text: 1, stash_image: 1, stash_shot: 1, stash_paused: 0,
     stash_text_max: STASH_TEXT_MAX_DEFAULT, stash_image_max: STASH_IMAGE_MAX_DEFAULT,
     stash_key: 'Alt+V', stash_middle: 1, middle_action: 'stash', stash_ring: 0, stash_direct_paste: 1,
+    // 存储位置（stash15）：空 = 默认 pet.ini 同目录 stash/；填绝对路径则条目存那里
+    stash_dir: '',
     music_peak: 0.003, skin: DEFAULT_SKIN, sock_black: 1,
     action: 'glance', backlight: 30,
     autostart: 1, beta_update: 0,
@@ -762,6 +764,7 @@ export function loadConfig(text, availableKeys) {
   cfg.pet.middle_action = resolveMiddleAction({ middle_action: pet.middle_action, stash_middle: cfg.pet.stash_middle });
   cfg.pet.stash_middle = cfg.pet.middle_action === 'off' ? 0 : 1;
   cfg.pet.stash_key = pet.stash_key === undefined || pet.stash_key === null ? 'Alt+V' : String(pet.stash_key);
+  cfg.pet.stash_dir = pet.stash_dir ? decodeIniText(String(pet.stash_dir)).trim() : '';
   cfg.pet.sign_phrases = (typeof pet.sign_phrases === 'string' && pet.sign_phrases.length > 0)
     ? decodeIniText(pet.sign_phrases).split(/\r?\n/).map(s => s.trim()).filter(Boolean)
     : [];
@@ -1062,6 +1065,7 @@ export function serializeConfig(cfg) {
   push('stash_middle', resolveMiddleAction(p) === 'off' ? '0' : '1');
   push('stash_ring', p.stash_ring ? '1' : '0');
   push('stash_direct_paste', p.stash_direct_paste !== 0 ? '1' : '0');
+  push('stash_dir', encodeIniText(p.stash_dir || ''));
   push('key_log', p.key_log ? '1' : '0');
   push('typing_hold', String(normalizeTypingHold(p.typing_hold)));
   push('shot_hold', String(normalizeShotHold(p.shot_hold)));

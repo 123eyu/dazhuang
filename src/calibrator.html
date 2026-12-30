@@ -1468,7 +1468,7 @@
             <span class="prop-label">周期</span><input type="number" id="microPeriod" class="num-xs" min="0.3" max="30" step="0.1" value="3"><span>s</span>
             <label class="field" title="开启后播放该动作时直接播放此特效，不受设备/触发状态限制"><input type="checkbox" id="chkMicroAlwaysOn"> 常开</label>
             <span class="prop-label" id="fxTriggerLabel">触发</span>
-            <select id="fxTrigger" title="特效何时显示：常开一直显示，或摸头/戳头/连戳警告/哭/点击/落地/拖拽/提醒/犯困/听歌/打字等情况下才显示">
+            <select id="fxTrigger" title="特效何时显示：常开一直显示，或摸头/戳头/连戳警告/哭/点击/落地/拖拽/提醒/犯困/听歌/打字/截图/接通电源/拔掉电源/电量低等情况下才显示">
               <option value="always">常开（一直显示）</option>
               <option value="pet">摸头时</option>
               <option value="poke">戳头时</option>
@@ -1483,6 +1483,10 @@
               <option value="doze">犯困时</option>
               <option value="music">听歌时</option>
               <option value="typing">打字时</option>
+              <option value="shot">截图时</option>
+              <option value="power">接通电源时</option>
+              <option value="unplug">拔掉电源时</option>
+              <option value="lowbatt">电量低时</option>
             </select>
             <label class="field" title="开启后微动与特效仅作用于当前帧；默认关闭并作用于当前动作所有帧"><input type="checkbox" id="chkMicroPerFrame"> 仅当前帧</label>
             <button id="btnClearMicro" title="清除当前动作的微动区域">清除微动</button>

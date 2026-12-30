@@ -13,13 +13,12 @@ html, body {
   -webkit-font-smoothing: antialiased; user-select: none;
 }
 button:focus-visible, input:focus-visible { outline: 2px solid rgb(var(--brand)); outline-offset: 1px; }
-#stash-root { width: 100vw; height: 100vh; padding: 6px; }
+#stash-root { width: 100vw; height: 100vh; padding: 0; } /* stash18: 卡片贴窗边，边缘外完全透明无边条 */
 .drawer {
   height: 100%; display: flex; flex-direction: column;
   background: rgba(255, 255, 255, 0.97);
   border: 1px solid rgb(var(--line));
   border-radius: 16px;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
   overflow: hidden;
 }
 .head {

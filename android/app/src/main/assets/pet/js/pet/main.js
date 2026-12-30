@@ -908,11 +908,11 @@ export function bindEvents() {
     let dropBadgeTimer = 0;
     const placeDropBadge = () => {
       try {
-        const anchor = typeof engine.eyeTopAnchorNorm === 'function'
-          ? engine.eyeTopAnchorNorm(now(), 0.5, 0.25) : { nx: 0.5, ny: 0.25 };
+        // stash14：紧贴人物可见像素盒正上方（与抽屉锚点同源），不再按眼框锚点飘远
+        const lay = layoutNow();
+        const rect = visibleAnchorRect({ win: { x: 0, y: 0 }, lay, box: currentVisibleBox(), unit: 1 });
         const pos = dropBadgePos({
-          anchorNx: anchor.nx, anchorNy: anchor.ny,
-          W: engine.W, headroom: engine.headroom, petH: engine.petH, dpr: engine.dpr || 1,
+          rect, layW: lay.W, layH: lay.H,
           badgeW: dropBadge.offsetWidth, badgeH: dropBadge.offsetHeight,
           winW: window.innerWidth, winH: window.innerHeight,
         });
@@ -973,6 +973,20 @@ export function bindEvents() {
         engine.setOSD('info', msg, 0, 2.6);
       } else if (res && res.errors && res.errors.length) {
         engine.setOSD('info', res.errors[0], 0, 2.6);
+      } else engine.setOSD('info', '图片已在暂存箱里', 0, 2.0);
+    });
+    // stash14：Rust 原生 IDropTarget 落点结果（主路径，不依赖 WebView 事件）
+    bridge.on('drop-result', p => {
+      showDropBadge(false);
+      dropBadgeOffAt = 0;
+      if (!p || !p.accepted) return;
+      if (p.added > 0) {
+        let msg = `已暂存 ${p.added} 张图片`;
+        if (p.existing) msg += `，${p.existing} 张已在箱里`;
+        if (p.errors && p.errors.length) msg += `，${p.errors.length} 张失败`;
+        engine.setOSD('info', msg, 0, 2.6);
+      } else if (p.errors && p.errors.length) {
+        engine.setOSD('info', p.errors[0], 0, 2.6);
       } else engine.setOSD('info', '图片已在暂存箱里', 0, 2.0);
     });
   }
@@ -1036,7 +1050,10 @@ export function bindEvents() {
     if (!IS_MAIN) return; // 全屏隐藏由主宠统一决策并同步状态（S10）
     S.fullscreen = !!(p && p.on);
     const pinTop = !!(S.cfg && S.cfg.pet && S.cfg.pet.pin_topmost);
-    if (S.fullscreen && !pinTop && !S.hidden && !S.panelOpen && !S.dragging) {
+    // 截图编辑窗本身是全屏前台窗：编辑期间不因它自动隐藏桌宠，
+    // 否则守护被 hidden 挡住、编辑中途保持丢失（stash16）
+    const shotEditing = !!(S.react && S.react.active && S.react.kind === 'shot' && S.react.editing);
+    if (S.fullscreen && !pinTop && !S.hidden && !S.panelOpen && !S.dragging && !shotEditing) {
       S.autoHidden = true;
       setHidden(true);
     } else if (!S.fullscreen && S.autoHidden) {
@@ -1546,6 +1563,7 @@ export function perfState() {
     holdStartAt: S.holdStartAt, ring: S.ring, ringOpening: S.ringOpening,
     remind: S.remind, show: S.show, hoverPreview: S.hoverPreview,
     previewActive: !!(S.previewUntil && now() < S.previewUntil),
+    interactActive: !!(S.react && S.react.active), // stash17: 保持期性能模式提全帧
     say: engine.say, particlesActive: !!(engine.particles && engine.particles.length),
     fxAmbient: !!engine.fxAmbientActive,
   });
@@ -1712,7 +1730,8 @@ export function tickInner(tIn) {
   }
   if (S.typingActive && t >= S.typingUntil && !busy) {
     S.typingActive = false;
-    if (typingAct && engine.act === typingAct) {
+    // 截图/电源保持期打字到期不切走（同绑动作时也会误切，stash16）
+    if (typingAct && engine.act === typingAct && !(S.react && S.react.active)) {
       if (S.musicOn && musicAct) {
         engine.setAction(musicAct, t, { dwell: 1e9 });
         S.noteAt = 0;
@@ -1723,7 +1742,7 @@ export function tickInner(tIn) {
   }
   if (S.shyActive && t >= S.shyUntil && !busy && !S.hoverInside) {
     S.shyActive = false;
-    if (hoverAct && engine.act === hoverAct) {
+    if (hoverAct && engine.act === hoverAct && !(S.react && S.react.active)) {
       if (S.musicOn && musicAct) {
         engine.setAction(musicAct, t, { dwell: 1e9 });
         S.noteAt = 0;
@@ -1859,6 +1878,7 @@ export function tickInner(tIn) {
     typing: !!S.typingActive, music: !!S.musicOn, remind: !!S.remind,
     shot: !!(S.react && S.react.active && S.react.kind === 'shot'),
     power: !!(S.react && S.react.active && (S.react.kind === 'power' || S.react.kind === 'unplug')),
+    unplug: !!(S.react && S.react.active && S.react.kind === 'unplug'),
     lowbatt: !!(S.react && S.react.active && S.react.kind === 'lowbatt'),
     doze: engine.act === 'doze' || engine.act === 'sleep' || engine.act === 'sleepy',
   };

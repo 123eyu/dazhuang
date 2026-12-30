@@ -312,9 +312,10 @@ export const bridge = {
     }
   },
 
-  async closeShot() {
+  async closeShot(seq) {
     if (!hasTauri) return;
-    try { await TAURI.core.invoke('close_shot'); } catch (e) { /* 忽略 */ }
+    // stash18: 带本次会话 seq，旧会话延迟定时器不误关新会话/提前发 end
+    try { await TAURI.core.invoke('close_shot', { seq: Number.isFinite(seq) ? seq : null }); } catch (e) { /* 忽略 */ }
   },
 
   async pinShot(w, h, rgba, x, y) {
@@ -378,6 +379,17 @@ export const bridge = {
   async stashClear(keepPinned) {
     if (!hasTauri) return false;
     try { await TAURI.core.invoke('stash_clear', { keepPinned: !!keepPinned }); return true; } catch (e) { return false; }
+  },
+
+  // 存储位置（stash15）：设置/迁移，抛错字符串 = 失败原因（未切换）
+  async stashSetDir(path) {
+    if (!hasTauri) throw new Error('仅桌面端可用');
+    return await TAURI.core.invoke('stash_set_dir', { path: String(path || '') });
+  },
+
+  async stashPickDir() {
+    if (!hasTauri) return null;
+    try { return await TAURI.core.invoke('stash_pick_dir'); } catch (e) { return null; }
   },
 
   async stashAddImage(w, h, rgba, source) {

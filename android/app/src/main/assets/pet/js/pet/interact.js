@@ -398,7 +398,10 @@ export function updateInteract(t = now()) {
     // 面板预览挡住时延后重试不丢弃（旧逻辑先清后判，预览期摸头恢复被吞）；
     // 拖拽/提醒/打字等接管切走动作则丢弃，不拽回
     const step = interactReturnStep(back, engine.act, {
-      waitOnly: !!S.hoverPreview || !!(S.previewUntil && t < S.previewUntil),
+      // 截图/电源保持期延后恢复不丢弃：保持动作切走后 currentAct!=played，
+      // 不延后会被当外部接管丢弃；保持结束后再回原动作（stash16）
+      waitOnly: !!S.hoverPreview || !!(S.previewUntil && t < S.previewUntil)
+        || !!(S.react && S.react.active),
       blocked: !!(S.dragging || S.phys || S.remind || S.typingActive || S.musicOn),
     });
     if (step === 'wait') {

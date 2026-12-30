@@ -43,7 +43,7 @@ ok(lib.includes('ini_bool(&t, "dev_overlay", false)'), '诊断日志受开发者
 ok(lib.includes('let drop_hover = lbtn') && lib.includes('&& !held_inside')
   && lib.includes('&& opaque') && lib.includes('state.stash_on.load'),
   '外部拖拽进入可见像素临时取消穿透（stash12 改口径，透明区不提示）');
-ok(lib.includes('let ignore = if drop_arm {'), 'drop_arm 时 ignore=false，OLE 能选中桌宠（stash13 提前到窗口矩形）');
+ok(lib.includes('} else if drop_arm {'), 'drop_arm 时 ignore=false，OLE 能选中桌宠（stash13 提前到窗口矩形；stash17 编辑期穿透在其前）');
 ok(lib.includes('"drop-hover"'), '悬停提示事件发给桌宠前端');
 ok(petMain.includes("bridge.on('drop-hover'") && petMain.includes('松开存到暂存区'),
   '悬停显示「松开存到暂存区」气泡（stash13 去虚线框、改脑袋上方）');

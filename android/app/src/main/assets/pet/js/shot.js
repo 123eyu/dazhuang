@@ -249,7 +249,7 @@ async function loadShot() {
       if (!data || !data.w || !data.h) {
         toast('没有可用的截图数据', true);
         clearTimeout(closeTimer);
-        closeTimer = setTimeout(() => bridge.closeShot(), 800);
+        closeTimer = setTimeout(() => bridge.closeShot(lastShotSeq), 800);
         return;
       }
       if (data.seq && data.seq === lastShotSeq) {
@@ -712,7 +712,7 @@ if (sizeInput) {
 }
 updateSizePreview(false);
 document.getElementById('undo').addEventListener('click', performUndo);
-document.getElementById('cancel').addEventListener('click', () => bridge.closeShot());
+document.getElementById('cancel').addEventListener('click', () => bridge.closeShot(lastShotSeq));
 
 // 截图完成自动入暂存箱（Rust 侧按 stash_shot/暂停开关门控；与复制入箱哈希去重，只存一条）
 async function stashShot(out) {
@@ -736,7 +736,7 @@ document.getElementById('save').addEventListener('click', async () => {
       stashShot(out);
       toast('已保存：' + path);
       clearTimeout(closeTimer);
-      closeTimer = setTimeout(() => bridge.closeShot(), 900);
+      closeTimer = setTimeout(() => bridge.closeShot(lastShotSeq), 900);
     }
     // path === null 表示用户在文件对话框点了取消，保留当前编辑状态不退出
   } catch (e) {
@@ -758,7 +758,7 @@ document.getElementById('copy').addEventListener('click', async () => {
       stashShot(out);
       toast('已复制到剪贴板');
       clearTimeout(closeTimer);
-      closeTimer = setTimeout(() => bridge.closeShot(), 650);
+      closeTimer = setTimeout(() => bridge.closeShot(lastShotSeq), 650);
     } else {
       toast('复制失败：' + ((res && res.error) || ''), true);
     }
@@ -785,7 +785,7 @@ document.getElementById('pin').addEventListener('click', async () => {
       stashShot(out); // 入暂存一条（哈希去重，不重复计数）
       toast('已钉在屏幕上，拖动可挪，双击关闭');
       clearTimeout(closeTimer);
-      closeTimer = setTimeout(() => bridge.closeShot(), 500);
+      closeTimer = setTimeout(() => bridge.closeShot(lastShotSeq), 500);
     } else {
       toast('钉图失败', true);
     }
@@ -801,7 +801,7 @@ window.addEventListener('keydown', ev => {
   const t = ev.target;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'
     || t.tagName === 'SELECT' || t.isContentEditable)) return;
-  if (ev.key === 'Escape') bridge.closeShot();
+  if (ev.key === 'Escape') bridge.closeShot(lastShotSeq);
   else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
     document.getElementById('save').click();

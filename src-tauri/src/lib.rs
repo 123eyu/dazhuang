@@ -38,6 +38,9 @@ mod platform {
     pub fn cursor_monitor_rect() -> Option<(i32, i32, i32, i32)> { None }
     pub fn set_fx_hwnd(_hwnd: isize) {}
     pub fn set_shot_hwnd(_hwnd: isize) {}
+    pub fn is_shot_hwnd(_hwnd: isize) -> bool { false }
+    pub fn set_shot_editing(_on: bool) {}
+    pub fn shot_editing() -> bool { false }
     pub fn apply_shot_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
     pub fn set_sock_hwnd(_hwnd: isize) {}
     pub fn set_pet_visible(_visible: bool) {}
@@ -57,6 +60,8 @@ mod platform {
     pub fn known_folder_path(_kind: &str) -> Option<std::path::PathBuf> { None }
     pub fn shutdown_hooks() {}
     pub fn drag_out_files(_paths: &[std::path::PathBuf]) -> Result<bool, String> { Err("当前平台不支持拖出".into()) }
+    pub fn set_drop_callback(_cb: fn(&str, &str, &[String])) {}
+    pub fn register_drop_target(_hwnd: isize, _label: &str) -> String { "非 Windows".into() }
     pub fn set_drag_out_active(_on: bool) {}
     pub fn focus_window(_hwnd: isize) -> bool { false }
     pub fn send_ctrl_v() -> bool { false }
@@ -152,6 +157,8 @@ pub struct AppState {
     /// 截图钉图：label -> (PNG 字节, 原始宽, 原始高, 当前缩放)；关窗即移除释放
     pub pin_images: Mutex<HashMap<String, (Vec<u8>, u32, u32, f64)>>,
     pub pin_seq: AtomicU64,
+    /// 拖图提示（可见像素命中）最近亮着的时刻 ms（stash14 原生落点把关）
+    pub drop_hover_at: Mutex<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -210,6 +217,7 @@ impl AppState {
             shot: Mutex::new(None),
             pin_images: Mutex::new(HashMap::new()),
             pin_seq: AtomicU64::new(0),
+            drop_hover_at: Mutex::new(HashMap::new()),
         }
     }
 
@@ -581,6 +589,13 @@ fn apply_switches(state: &AppState, text: &str) {
         .store(ini_u64(text, "stash_image_max", stash::IMAGE_MAX_DEFAULT), Ordering::Relaxed);
     let stash_text_max = ini_u64(text, "stash_text_max", stash::TEXT_MAX_DEFAULT);
     let stash_image_max = ini_u64(text, "stash_image_max", stash::IMAGE_MAX_DEFAULT);
+    // 存储位置（stash15）：pet.ini stash_dir 为空 = 默认同目录 stash/
+    let stash_dir_cfg = config::ini_get(text, "pet", "stash_dir").unwrap_or_default();
+    stash::set_dir_override(if stash_dir_cfg.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(stash_dir_cfg.trim()))
+    });
     if ini_bool(text, "stash_enabled", true) {
         stash::apply_limits(state.cfg_path(), stash_text_max, stash_image_max);
     }
@@ -2637,6 +2652,16 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
             .ok()
             .flatten()
         else {
+            // stash18: 编辑中再按快捷键且抓屏失败，旧编辑窗已被隐藏，
+            // 必须复位+发 end，否则 editing 卡死（永久穿透/动作卡拍照）
+            if platform::shot_editing() {
+                platform::set_shot_editing(false);
+                if let Ok(mut s) = state.shot.lock() {
+                    *s = None;
+                }
+                let _ = app.emit_to("pet", "shot-react",
+                    serde_json::json!({ "phase": "end", "reason": "capture-fail" }));
+            }
             return Ok(false);
         };
         let (mon_x, mon_y, mon_w, mon_h) =
@@ -2656,6 +2681,12 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
                 mon_h,
             });
         }
+        // stash17 瞬间切换：抓屏一完成立刻通知桌宠切拍照动作（截图内容已
+        // 抓定，不污染），不等编辑窗现建 WebView+show（那段 100-600ms 全
+        // 压在切换之前，是「按了不瞬间切」的主因）。编辑标志同步置位：
+        // spawn_follow 跳过吸附/全屏判定，命中轮询让桌宠编辑期全穿透。
+        platform::set_shot_editing(true);
+        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "start" }));
         let win = if let Some(w) = app.get_webview_window("shot") {
             w
         } else {
@@ -2688,6 +2719,8 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
                 if let Ok(mut s) = state.shot.lock() {
                     *s = None;
                 }
+                platform::set_shot_editing(false);
+                let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "end", "reason": "build-fail" }));
                 return Ok(false);
             };
             w
@@ -2761,8 +2794,12 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
             }
         });
         let _ = app.emit_to("shot", "shot-open", serde_json::json!({}));
-        // 截图互动：抓屏完成后才通知桌宠切动作（不污染截图本身），所有入口共用
-        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "start" }));
+        // stash17: 编辑窗已 show，把主桌宠抬到编辑窗之上保持拍照动作可见
+        if let Some(pet) = app.get_webview_window("pet") {
+            if let Ok(hwnd) = pet.hwnd() {
+                platform::bring_topmost_no_activate(hwnd.0 as isize);
+            }
+        }
         Ok(true)
     }
     #[cfg(not(windows))]
@@ -2802,14 +2839,25 @@ fn release_shot_raw(state: State<AppState>) {
 }
 
 #[tauri::command]
-fn close_shot(app: AppHandle, state: State<AppState>) {
+fn close_shot(app: AppHandle, state: State<AppState>, seq: Option<u64>) {
+    // stash18: 旧会话的延迟 closeTimer（保存/复制/钉图后 500-900ms）若在
+    // 新会话抓屏+建窗期间到期，会误关新编辑窗并提前发 end、保持提前
+    // 进入 hold 到期切回。带 seq 时只关匹配的会话；无 seq（旧调用）照旧。
+    if let Some(want) = seq {
+        let cur = state.shot.lock().ok()
+            .and_then(|s| s.as_ref().map(|d| d.seq));
+        if cur != Some(want) {
+            return;
+        }
+    }
     let was_open = state.shot.lock().map(|s| s.is_some()).unwrap_or(false);
     if let Ok(mut s) = state.shot.lock() {
         *s = None;
     }
+    platform::set_shot_editing(false);
     if was_open {
         // 保存/复制/钉图/取消都走 close_shot：截图互动进入结束保持
-        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "end" }));
+        let _ = app.emit_to("pet", "shot-react", serde_json::json!({ "phase": "end", "reason": "close" }));
     }
     platform::set_shot_hwnd(0);
     if let Some(win) = app.get_webview_window("shot") {
@@ -3257,6 +3305,17 @@ async fn save_shot_file(
                 platform::bring_topmost_no_activate(h);
             }
             let _ = w.set_focus();
+            // stash18: 对话框取消后继续标注，编辑窗刚被抬回置顶层，
+            // 镜像 start_shot 把主桌宠再抬到编辑窗之上，否则剩余编辑期
+            // 桌宠被不透明编辑窗盖住（保存成功 900ms 后关窗也要抬，防闪没）
+            #[cfg(windows)]
+            if platform::shot_editing() {
+                if let Some(pet) = app.get_webview_window("pet") {
+                    if let Ok(hwnd) = pet.hwnd() {
+                        platform::bring_topmost_no_activate(hwnd.0 as isize);
+                    }
+                }
+            }
         }
     }
     let Some(fp) = picked else {
@@ -3465,6 +3524,11 @@ async fn set_instances(app: AppHandle, n: u32) -> Result<u32, String> {
         if let Ok(hwnd) = win.hwnd() {
             platform::register_pet_hwnd(hwnd.0 as isize);
         }
+        {
+            let app2 = app.clone();
+            let win2 = win.clone();
+            let _ = win.run_on_main_thread(move || register_native_drop(&app2, &win2));
+        }
         log_line(&cfg_path, &format!("inst {} created", label));
     }
     // 多余的窗口关掉，并清理其命中/拖拽/碰撞/期望矩形状态
@@ -3637,6 +3701,62 @@ fn stash_clear(app: AppHandle, state: State<AppState>, keep_pinned: bool) -> Res
     stash::clear(state.cfg_path(), keep_pinned)?;
     emit_stash_changed(&app, "clear");
     Ok(())
+}
+
+/// 设置存储位置（stash15）：path 为空 = 恢复默认（pet.ini 同目录 stash/）。
+/// 现有条目迁移/切换见 stash::migrate_dir；成功后写回 pet.ini 并广播刷新。
+#[tauri::command]
+async fn stash_set_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let cfg = state.cfg_path().clone();
+    let trimmed = path.trim().to_string();
+    let target = if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(&trimmed))
+    };
+    let cfg2 = cfg.clone();
+    let (dir, note) = tauri::async_runtime::spawn_blocking(move || {
+        stash::migrate_dir(&cfg2, target)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let text = config::read(&cfg);
+    let updated = config::ini_set(&text, "pet", "stash_dir", &trimmed);
+    config::write(&cfg, &updated).map_err(|e| e.to_string())?;
+    emit_stash_changed(&app, "dir");
+    Ok(serde_json::json!({ "dir": dir.to_string_lossy(), "note": note }))
+}
+
+/// 选择存储目录（只选不切换，切换走 stash_set_dir 带迁移）。
+#[tauri::command]
+async fn stash_pick_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let cur = stash::stash_dir(state.cfg_path());
+    let app_c = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app_c
+            .dialog()
+            .file()
+            .set_title("选择暂存箱存储位置")
+            .set_directory(cur);
+        if let Some(win) = app_c.get_webview_window("panel") {
+            builder = builder.set_parent(&win);
+        }
+        builder.blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(win) = app.get_webview_window("panel") {
+        let _ = win.set_focus();
+    }
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
 }
 
 
@@ -4095,6 +4215,7 @@ fn open_stash_drawer(app: &AppHandle) -> Result<(), String> {
         w
     } else {
         WebviewWindowBuilder::new(app, "stash", WebviewUrl::App("stash.html".into()))
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .title("暂存箱")
             .transparent(true)
             .decorations(false)
@@ -4217,6 +4338,7 @@ async fn sysinfo_open(app: AppHandle, anchor: Option<StashAnchor>) -> Result<ser
         w
     } else {
         WebviewWindowBuilder::new(&app, "sysinfo", WebviewUrl::App("sysinfo.html".into()))
+            .background_color(tauri::window::Color(0, 0, 0, 0))
             .title("系统信息")
             .transparent(true)
             .decorations(false)
@@ -4301,6 +4423,81 @@ fn log_line(config_path: &std::path::Path, msg: &str) {
 #[tauri::command]
 fn debug_log(state: State<AppState>, msg: String) {
     log_line(state.cfg_path(), &msg);
+}
+
+/// 原生拖放目标回调的 AppHandle（stash14）：IDropTarget::Drop 在 UI 线程
+/// 同步回调，这里直接入箱并通知前端，不再依赖 WebView drag-drop 事件。
+static DROP_APP: OnceLock<AppHandle> = OnceLock::new();
+
+fn drop_diag(app: &AppHandle, msg: &str) {
+    let state = app.state::<AppState>();
+    let dev = std::fs::read_to_string(state.cfg_path())
+        .map(|t| ini_bool(&t, "dev_overlay", false))
+        .unwrap_or(false);
+    if dev {
+        log_line(state.cfg_path(), &format!("drop-diag {msg}"));
+    }
+}
+
+fn on_native_drop(phase: &str, label: &str, paths: &[String]) {
+    let Some(app) = DROP_APP.get() else { return };
+    drop_diag(app, &format!("phase={phase} label={label} paths={}", paths.len()));
+    if phase != "drop" {
+        return;
+    }
+    let state = app.state::<AppState>();
+    // 落点把关：提示（可见像素命中）最近 1.2 秒内亮过才入箱；
+    // 全程透明区松手不入（与前端 dropInAccept 同口径，宽限放宽防竞态）
+    let hover_at = state
+        .drop_hover_at
+        .lock()
+        .ok()
+        .and_then(|m| m.get(label).copied())
+        .unwrap_or(0);
+    let accept = hover_at > 0 && now_ms().saturating_sub(hover_at) <= 1200;
+    let text = config::read(state.cfg_path());
+    let stash_on = ini_bool(&text, "stash_enabled", true);
+    drop_diag(app, &format!("drop accept={accept} stash_on={stash_on} hover_age_ms={}",
+        now_ms().saturating_sub(hover_at)));
+    if !accept || !stash_on || paths.is_empty() {
+        let _ = app.emit_to(label, "drop-result", serde_json::json!({
+            "accepted": false, "added": 0, "existing": 0, "errors": []
+        }));
+        return;
+    }
+    let (tmax, imax) = stash_limits_from_ini(&text);
+    let imax_eff = imax.max(paths.len() as u64);
+    let cfg = state.cfg_path().clone();
+    let mut added = 0u64;
+    let mut existing = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in paths {
+        if !seen.insert(p.clone()) { existing += 1; continue; }
+        match stash::add_image_file(&cfg, Path::new(p), tmax, imax_eff) {
+            Ok(stash::AddResult::New(_)) => added += 1,
+            Ok(stash::AddResult::Existing) => existing += 1,
+            Err(e) => errors.push(e),
+        }
+    }
+    drop_diag(app, &format!("drop added={added} existing={existing} errors={errors:?}"));
+    if added > 0 {
+        emit_stash_changed_source(app, "image", "drop");
+    }
+    let _ = app.emit_to(label, "drop-result", serde_json::json!({
+        "accepted": true, "added": added, "existing": existing, "errors": errors
+    }));
+}
+
+/// 给一只桌宠窗注册原生拖放目标（必须在 UI 线程调用）
+fn register_native_drop(app: &AppHandle, win: &WebviewWindow) {
+    let _ = DROP_APP.set(app.clone());
+    platform::set_drop_callback(on_native_drop);
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        let diag = platform::register_drop_target(hwnd.0 as isize, win.label());
+        drop_diag(app, &format!("register label={} {diag}", win.label()));
+    }
 }
 
 fn spawn_poller(app: AppHandle) {
@@ -4513,6 +4710,11 @@ fn spawn_poller(app: AppHandle) {
                     && !held_inside
                     && inside
                     && state.stash_on.load(Ordering::Relaxed);
+                if drop_hover {
+                    if let Ok(mut m) = state.drop_hover_at.lock() {
+                        m.insert(label.clone(), now_ms());
+                    }
+                }
                 if prev_drop_hover.get(label).copied().unwrap_or(false) != drop_hover {
                     prev_drop_hover.insert(label.clone(), drop_hover);
                     let _ = app.emit_to(
@@ -4524,7 +4726,11 @@ fn spawn_poller(app: AppHandle) {
                 // 按住期间只认「按下那一刻是否压在人物上」：拖拽时窗口跟着光标跑，
                 // 光标必然会有几帧落在人物轮廓外，若这时按当前像素判穿透，
                 // 窗口立刻变成点击穿透，前端收不到 pointermove/pointerup，人就彻底拖不动了
-                let ignore = if drop_arm {
+                // stash17: 截图编辑期主桌宠在编辑窗之上可见，但必须全
+                // 穿透，否则人物身体挡住框选/标注落点
+                let ignore = if platform::shot_editing() && label == "pet" {
+                    true
+                } else if drop_arm {
                     false
                 } else if lbtn {
                     !held_inside
@@ -4682,7 +4888,18 @@ fn spawn_follow(app: AppHandle) {
                 .as_ref()
                 .map(|m| monitor_to_rect(m, primary.as_ref()));
 
+            // stash17: 截图编辑进行中整轮跳过——fg 判定先排除自家进程，
+            // is_shot_hwnd 永远走不到（stash16 死代码），实际 fg=None 会
+            // 发 seat 把桌宠拉到任务栏/自由落体、发 fullscreen-off。
+            if platform::shot_editing() {
+                continue;
+            }
             let fg = platform::foreground_info();
+            // 自家截图编辑窗在前台：不算全屏程序、不做吸附跟随，保持
+            // 全屏状态不变，编辑期间桌宠不被自动隐藏（stash16）
+            if fg.as_ref().map(|i| platform::is_shot_hwnd(i.id as isize)).unwrap_or(false) {
+                continue;
+            }
             let same_mon = match (&fg, &pet_mr) {
                 (Some(info), Some(pm)) => fg_same_monitor(&win, info, pm),
                 _ => true,
@@ -5251,6 +5468,8 @@ pub fn run() {
             stash_delete,
             stash_pin,
             stash_clear,
+            stash_set_dir,
+            stash_pick_dir,
             stash_add_image,
             stash_add_files,
             stash_set_paused,
@@ -5344,6 +5563,9 @@ pub fn run() {
                         platform::demote_from_topmost(pet_hwnd);
                     }
                     platform::start_zorder_guard(pet_hwnd, 0);
+                    if let Some(w) = handle.get_webview_window("pet") {
+                        register_native_drop(&handle, &w);
+                    }
                 }
             }
             #[cfg(not(windows))]
@@ -5455,9 +5677,18 @@ pub fn run() {
                         *pre = None;
                     };
                 } else if window.label() == "shot" {
+                    // Alt+F4 关编辑窗也要发 end（stash17），否则 editing 永久
+                    // true、动作卡死在截图动作且轮换永久被挡
                     platform::set_shot_hwnd(0);
+                    platform::set_shot_editing(false);
+                    let was_open = window.app_handle().state::<AppState>().shot.lock()
+                        .map(|s| s.is_some()).unwrap_or(false);
                     if let Ok(mut s) = window.app_handle().state::<AppState>().shot.lock() {
                         *s = None;
+                    }
+                    if was_open {
+                        let _ = window.app_handle().emit_to("pet", "shot-react",
+                            serde_json::json!({ "phase": "end", "reason": "alt-f4" }));
                     }
                 } else if window.label() == "calibrator" {
                     api.prevent_close();
@@ -5534,6 +5765,19 @@ pub fn run() {
                     platform::set_fx_hwnd(0);
                 } else if window.label() == "shot" {
                     platform::set_shot_hwnd(0);
+                    // stash18: 编辑窗被销毁（非 CloseRequested）也要复位+发
+                    // end，否则 editing 卡死。正常关窗路径 shot 已清空、
+                    // was_open 为假，不重复发。
+                    let was_open = window.app_handle().state::<AppState>().shot.lock()
+                        .map(|s| s.is_some()).unwrap_or(false);
+                    if was_open {
+                        platform::set_shot_editing(false);
+                        if let Ok(mut s) = window.app_handle().state::<AppState>().shot.lock() {
+                            *s = None;
+                        }
+                        let _ = window.app_handle().emit_to("pet", "shot-react",
+                            serde_json::json!({ "phase": "end", "reason": "destroyed" }));
+                    }
                 } else if window.label().starts_with("pin-") {
                     // 钉图窗销毁（Alt+F4 等）释放图片内存
                     if let Ok(mut map) = window.app_handle().state::<AppState>().pin_images.lock() {

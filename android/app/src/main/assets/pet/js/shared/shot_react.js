@@ -49,12 +49,14 @@ export function shotReactExpired(state, t) {
  * 是否允许截图互动切动作（纯函数）：互动总开关+截图分项开关开、主宠、
  * 非隐藏/提醒/拖拽/抛飞/演出/偷看/预览。打字/听歌不抑制截图（截图优先，
  * 编辑期间键盘是标注快捷键）；提醒/拖拽等硬状态抑制，状态解除后 tick 补切。
+ * 例外：截图编辑期（flags.editing）不被 hidden/autoHidden 挡——截图窗本身
+ * 是全屏前台窗，会触发全屏自动隐藏，挡住守护就会在编辑中途丢保持（stash16）。
  */
 export function shotReactAllowed(interact, flags = {}, kind = 'shot') {
   const c = interact && typeof interact === 'object' ? interact : {};
   if (!c.enabled || !c[kind]) return false;
   if (!flags.isMain || !flags.ready) return false;
-  if (flags.hidden || flags.autoHidden) return false;
+  if ((flags.hidden || flags.autoHidden) && !(kind === 'shot' && flags.editing)) return false;
   if (flags.remind || flags.dragging || flags.phys || flags.show || flags.peek
     || flags.hoverPreview || flags.reloading) return false;
   return true;

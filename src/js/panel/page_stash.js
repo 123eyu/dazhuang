@@ -84,25 +84,16 @@ export function renderStash() {
           <button class="btn" id="stashkey-cap">修改</button>
           <button class="btn ghost" id="stashkey-clear">禁用</button>
         </div>
+        <div class="row"><div class="grow"><div class="label">存储位置</div>
+          <div class="desc">条目存这个文件夹（留空 = 默认 pet.ini 同目录 stash 文件夹）。改后现有条目迁移过去、原目录保留不删；目标已有暂存数据则切换到那份。密码本仍在 pet.ini 同目录，不随迁移</div></div>
+          <input class="input" id="stash-dir-input" value="${esc(p.stash_dir || '')}" placeholder="默认位置" style="flex:1;min-width:160px" aria-label="暂存箱存储位置">
+          <button class="btn" id="stash-dir-pick">选择目录</button>
+          <button class="btn primary" id="stash-dir-apply">应用</button>
+          <button class="btn ghost" id="stash-dir-default">恢复默认</button>
+        </div>
         <div class="row"><div class="grow"><div class="label">打开抽屉</div>
           <div class="desc">贴在大壮旁边弹出，点条目复制并关闭；Esc 或点外面关闭</div></div>
           <button class="btn primary" id="stash-open-now" ${on ? '' : 'disabled'}>打开暂存抽屉</button>
-        </div>
-      </div>
-      <div class="section setting-group">
-        <div class="section-title">已暂存 <span id="stash-count" style="font-weight:400;color:rgb(var(--ink-2))"></span></div>
-        <div class="row" style="gap:8px">
-          <div class="tabs" style="display:flex;gap:6px">
-            ${[['all', '全部'], ['text', '文字'], ['image', '图片']].map(([k, n]) =>
-              `<button class="btn ${stashTab === k ? 'primary' : 'ghost'}" data-stab="${k}">${n}</button>`).join('')}
-          </div>
-          <input class="input" id="stash-search" placeholder="搜索文字/图片名" value="${esc(stashQuery)}" style="flex:1" aria-label="搜索暂存条目">
-        </div>
-        <div id="stash-items"><div style="padding:18px;text-align:center;color:rgb(var(--ink-2));font-size:13px">加载中…</div></div>
-        <div class="row">
-          <div class="grow"><div class="desc" id="stash-dir"></div></div>
-          <button class="btn ghost" id="stash-clear-unpinned">清空未置顶</button>
-          <button class="btn ghost" id="stash-clear-all">全部清空</button>
         </div>
       </div>
       <div class="section setting-group">
@@ -120,10 +111,25 @@ export function renderStash() {
         </div>
       </div>
       <div class="section setting-group">
+        <div class="row" style="align-items:center">
+          <div class="grow"><div class="section-title" style="margin:0">已暂存 <span id="stash-count" style="font-weight:400;color:rgb(var(--ink-2))"></span></div></div>
+          <button class="btn ghost" id="stash-clear-unpinned">清空未置顶</button>
+          <button class="btn ghost" id="stash-clear-all">全部清空</button>
+        </div>
+        <div class="row" style="gap:8px">
+          <div class="tabs" style="display:flex;gap:6px">
+            ${[['all', '全部'], ['text', '文字'], ['image', '图片']].map(([k, n]) =>
+              `<button class="btn ${stashTab === k ? 'primary' : 'ghost'}" data-stab="${k}">${n}</button>`).join('')}
+          </div>
+          <input class="input" id="stash-search" placeholder="搜索文字/图片名" value="${esc(stashQuery)}" style="flex:1" aria-label="搜索暂存条目">
+        </div>
+        <div id="stash-items"><div style="padding:18px;text-align:center;color:rgb(var(--ink-2));font-size:13px">加载中…</div></div>
+      </div>
+      <div class="section setting-group">
         <div class="section-title">玩法说明</div>
         <div style="font-size:13px;line-height:1.8;color:rgb(var(--ink-2))">
           复制文字/图片自动入箱（同内容只更新时间，不重复存）；截图完成自动入箱；
-          把 png/jpg/bmp/gif 图片文件拖到大壮身上松手也能存（gif 取首帧）。<br>
+          把 png/jpg/bmp/gif/webp 图片文件拖到大壮身上松手也能存（gif/webp 动画取首帧）。<br>
           Ctrl 点选、Shift 连选、Ctrl+A 全选当前筛选，选中后拖出窗口可发到豆包/聊天对话框/文件夹（图片按文件、文字拼成 txt 一起拖）；单条不用选直接拖也行，拖出不删除条目。<br>
           打开抽屉：快捷键、中键点大壮、右键（在设置页把右键动作改成「打开暂存抽屉」）、
           圆环「暂存」扇区（需开启）、托盘菜单「暂存箱」。<br>
@@ -146,8 +152,9 @@ export function renderStash() {
           const im = stashItems.filter(i => i.kind === 'image').length;
           cnt.textContent = `文字 ${t} · 图片 ${im}` + (picked.selected.length ? ` · 已选 ${picked.selected.length}（拖出窗口即可发送，Esc 清选）` : '');
         }
-        const dirEl = scope.querySelector('#stash-dir');
-        if (dirEl && stashDir) dirEl.textContent = `存储位置：${stashDir}`;
+        const dirInput = scope.querySelector('#stash-dir-input');
+        if (dirInput && stashDir && document.activeElement !== dirInput
+          && !PS.cfg.pet.stash_dir) dirInput.placeholder = `默认位置：${stashDir}`;
         box.querySelectorAll('[data-row-id]').forEach(row => {
           row.addEventListener('mousedown', e => {
             if (e.button !== 0 || e.target.closest('[data-op]')) return;
@@ -300,6 +307,27 @@ export function renderStash() {
       };
       clearBtn('#stash-clear-unpinned', true, '清空未置顶条目');
       clearBtn('#stash-clear-all', false, '全部清空暂存箱');
+
+      // 存储位置（stash15）：填写/选择目录后点应用迁移切换；恢复默认回同目录 stash/
+      const dirInput = scope.querySelector('#stash-dir-input');
+      const applyDir = async (path) => {
+        try {
+          const res = await bridge.stashSetDir(path);
+          PS.cfg.pet.stash_dir = String(path || '').trim();
+          if (dirInput) dirInput.value = PS.cfg.pet.stash_dir;
+          toast(res && res.note ? res.note : '存储位置已更新');
+          refreshList();
+        } catch (err) { toast('存储位置未切换：' + String(err)); }
+      };
+      const dirApply = scope.querySelector('#stash-dir-apply');
+      if (dirApply && dirInput) dirApply.addEventListener('click', () => applyDir(dirInput.value));
+      const dirPick = scope.querySelector('#stash-dir-pick');
+      if (dirPick) dirPick.addEventListener('click', async () => {
+        const picked = await bridge.stashPickDir();
+        if (picked) applyDir(picked);
+      });
+      const dirDefault = scope.querySelector('#stash-dir-default');
+      if (dirDefault) dirDefault.addEventListener('click', () => applyDir(''));
 
       const openNow = scope.querySelector('#stash-open-now');
       if (openNow) openNow.addEventListener('click', async () => {

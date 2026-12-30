@@ -1991,6 +1991,7 @@ export class Engine {
       typing: st.typing === true || (Array.isArray(this.bubbles) && this.bubbles.length > 0),
       shot: st.shot === true || on('shot'),
       power: st.power === true || on('power'),
+      unplug: st.unplug === true || on('unplug'),
       lowbatt: st.lowbatt === true || on('lowbatt'),
       // legacy
       zzz: this.zzzEnabled !== false,
