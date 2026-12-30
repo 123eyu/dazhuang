@@ -5,14 +5,15 @@ import {
   PS, esc, toast, scheduleSave, save, bindSwitches, switchHtml,
   cancelHotkeyCapture, normalizeHotkey, openModalDialog,
 } from './store.js';
-import { filterStashItems, stashTimeLabel, normalizeStashMax, applyStashSelect, selectAllStash, stashDragPayload } from '../shared/stash_logic.js';
+import { filterStashItems, stashTimeLabel, normalizeStashMax, applyStashSelect, selectAllStash, stashDragPayload, dragOutSuppressUntil, isDragOutClickSuppressed } from '../shared/stash_logic.js';
 
 let stashItems = [];
 let stashTab = 'all';
 let stashQuery = '';
 let stashDir = '';
 let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选拖出（stash9）
-let dragOutSuppressClick = false;
+let dragOutSuppressExpiry = 0;
+let dragOutCleanup = null;
 
 function itemsHtml() {
   const list = filterStashItems(stashItems, stashTab, stashQuery);
@@ -23,7 +24,7 @@ function itemsHtml() {
   return list.map((it, i) => `
     <div class="row stash-row" data-row-id="${esc(it.id)}" data-row-i="${i}" style="align-items:flex-start;cursor:pointer;border-radius:10px;${picked.selected.includes(it.id) ? 'background:rgba(var(--brand),0.14);box-shadow:inset 0 0 0 2px rgba(var(--brand),0.5)' : ''}">
       ${it.kind === 'image'
-        ? `<img src="${it.thumb || ''}" alt="" style="width:52px;height:52px;object-fit:cover;border-radius:9px;flex:none;border:1px solid rgb(var(--line))">`
+        ? `<img src="${it.thumb || ''}" alt="" draggable="false" style="width:52px;height:52px;object-fit:cover;border-radius:9px;flex:none;border:1px solid rgb(var(--line))">`
         : ''}
       <div class="grow" style="min-width:0">
         <div style="font-size:13px;line-height:1.5;word-break:break-all;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(it.kind === 'image' ? (it.name || '图片') : (it.text || ''))}</div>
@@ -68,6 +69,8 @@ export function renderStash() {
           <div class="row"><div class="grow"><div class="label">暂存图片</div></div>${switchHtml(p.stash_image !== 0, 'stash_image', !on)}</div>
           <div class="row"><div class="grow"><div class="label">截图自动入箱</div></div>${switchHtml(p.stash_shot !== 0, 'stash_shot', !on)}</div>
           <div class="row"><div class="grow"><div class="label">圆环加「暂存」扇区</div></div>${switchHtml(!!p.stash_ring, 'stash_ring', !on)}</div>
+          <div class="row"><div class="grow"><div class="label">点击直接粘贴</div>
+            <div class="desc">抽屉里点文字/图片条目直接粘贴到打开抽屉前光标所在位置，不用再按 Ctrl+V；关掉只复制。密码本永不自动粘贴</div></div>${switchHtml(p.stash_direct_paste !== 0, 'stash_direct_paste', !on)}</div>
         </div>
         <div class="row"><div class="grow"><div class="label">最高存储文字（条）</div>
           <div class="desc">默认 20，超限删最旧的未置顶；上限自设不钳制，填 0 表示不保留未置顶文字</div></div>
@@ -148,29 +151,38 @@ export function renderStash() {
         box.querySelectorAll('[data-row-id]').forEach(row => {
           row.addEventListener('mousedown', e => {
             if (e.button !== 0 || e.target.closest('[data-op]')) return;
+            e.preventDefault(); // 关原生 img 单图拖拽，别抢 OLE 多文件拖出（stash10）
+            if (dragOutCleanup) dragOutCleanup();
             const startX = e.clientX, startY = e.clientY;
             const dragId = row.dataset.rowId;
             let started = false;
+            const cleanup = () => {
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', cleanup);
+              window.removeEventListener('blur', cleanup);
+              if (dragOutCleanup === cleanup) dragOutCleanup = null;
+            };
             const onMove = async ev => {
               if (started || Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
               started = true;
-              dragOutSuppressClick = true;
               const payload = stashDragPayload(filterStashItems(stashItems, stashTab, stashQuery), picked.selected, dragId);
               try {
                 const dropped = await bridge.stashDragOut(payload.ids);
                 if (dropped) toast(`已拖出 ${payload.ids.length} 条`);
               } catch (err) { toast(String(err)); }
-              setTimeout(() => { dragOutSuppressClick = false; }, 300);
+              finally {
+                cleanup();
+                dragOutSuppressExpiry = dragOutSuppressUntil(Date.now());
+              }
             };
-            const onUp = () => {
-              window.removeEventListener('mousemove', onMove);
-              window.removeEventListener('mouseup', onUp);
-            };
+            dragOutCleanup = cleanup;
             window.addEventListener('mousemove', onMove);
-            window.addEventListener('mouseup', onUp);
+            window.addEventListener('mouseup', cleanup);
+            window.addEventListener('blur', cleanup);
           });
+          row.addEventListener('dragstart', e => e.preventDefault());
           row.addEventListener('click', e => {
-            if (dragOutSuppressClick || e.target.closest('[data-op]')) return;
+            if (isDragOutClickSuppressed(dragOutSuppressExpiry, Date.now()) || e.target.closest('[data-op]')) return;
             if (e.ctrlKey || e.metaKey || e.shiftKey) {
               const ids = filterStashItems(stashItems, stashTab, stashQuery).map(x => x.id);
               picked = applyStashSelect(picked, ids, Number(row.dataset.rowI) || 0,

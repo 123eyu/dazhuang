@@ -117,11 +117,14 @@ pub fn classify_above(
 /// 汇总桌宠上方窗口（按从下到上、即 GW_HWNDPREV 遍历顺序）：
 /// 返回（是否有普通窗口压住桌宠，天花板窗口下标）。
 ///
-/// 天花板取「位于所有遮挡窗口之上的最低让位窗口」，桌宠插到它正下方
-/// 即可同时高于普通窗口、低于菜单/开始菜单。若让位窗口与遮挡窗口
-/// 交错（遮挡窗口在让位窗口之上），优先让位：取最低的让位窗口，
-/// 桌宠暂时仍在那个遮挡窗口之下，等让位窗口关闭后下一轮再抬升，
-/// 绝不盖住开始菜单/右键菜单。
+/// 天花板只取「位于所有遮挡窗口之上的最低让位窗口」：桌宠插到它正下方
+/// 即可同时高于普通窗口、低于菜单/开始菜单。若让位窗口在遮挡窗口之下
+/// （交错，如设置面板开着又被任务管理器盖住，面板在下、任务管理器在上），
+/// 旧逻辑取最低让位窗口封顶，桌宠被永久压在遮挡窗口之下（stash11 实机：
+/// 面板+任务管理器+钉图时桌宠跑到后面）。此时不设天花板，桌宠抬到普通
+/// 层顶部——面板暂时被桌宠盖住，用户点面板时面板 bring_to_front 后
+/// 天花板重新位于遮挡之上，桌宠自动退回面板正下方。菜单/开始菜单在
+/// 遮挡之上时天花板照常生效，绝不盖住它们。
 pub fn summarize_above(kinds: &[AboveKind]) -> (bool, Option<usize>) {
     let highest_obscurer = kinds.iter().rposition(|k| *k == AboveKind::Obscurer);
     let ceiling = match highest_obscurer {
@@ -130,8 +133,7 @@ pub fn summarize_above(kinds: &[AboveKind]) -> (bool, Option<usize>) {
             .enumerate()
             .skip(top + 1)
             .find(|(_, k)| **k == AboveKind::Ceiling)
-            .map(|(i, _)| i)
-            .or_else(|| kinds.iter().position(|k| *k == AboveKind::Ceiling)),
+            .map(|(i, _)| i),
         None => kinds.iter().position(|k| *k == AboveKind::Ceiling),
     };
     (highest_obscurer.is_some(), ceiling)
@@ -163,6 +165,11 @@ pub struct ZState {
     pub obscurer_above: bool,
     /// 桌宠上方有必须让位的普通层窗口（菜单/开始菜单/预览/面板）
     pub ceiling_above: bool,
+    /// 有 TOPMOST 层普通窗口压在桌宠之上且重叠（如任务管理器开着
+    /// 「始终置顶」）。桌宠已在 TOPMOST 层时必须在层内重新抬到最上，
+    /// 否则决策为 None 被永久压住（stash11）；桌宠不在 TOPMOST 层时
+    /// 不跨层（尊重关置顶口径）。
+    pub topmost_obscurer_above: bool,
 }
 
 /// 一轮 Z 序协调的决策（win.rs 执行）。
@@ -196,7 +203,12 @@ pub fn z_decision(s: &ZState) -> ZAction {
     }
     if s.taskbar_guard && s.taskbar_intersects {
         if s.has_topmost && !s.behind_taskbar {
-            // 已在任务栏之上的 TOPMOST 层：保持，别降层也别重复抬
+            // 已在任务栏之上的 TOPMOST 层：一般保持，别降层也别重复抬；
+            // 但有 TOPMOST 普通窗口（如置顶的任务管理器）压在上面时，
+            // 必须在 TOPMOST 层内重新抬到最上（让位浮层开着时除外）
+            if s.topmost_obscurer_above && !s.yield_above {
+                return ZAction::RaiseTopmostTaskbar;
+            }
             return ZAction::None;
         }
         if !s.yield_above {
@@ -212,6 +224,11 @@ pub fn z_decision(s: &ZState) -> ZAction {
         // 天花板抬到其正下方（RaiseBelowCeiling），浮层在 TOPMOST 层
         // 而普通窗口压着桌宠则抬普通层顶部（RaiseNormalTop，仍在浮层
         // 之下），两者皆无则 None；浮层关闭后下一轮再压任务栏
+    }
+    // 已占 TOPMOST 层（任务栏保护/拖出保层残留）又被 TOPMOST 普通窗口
+    // 压住：层内重抬，不降层；让位浮层开着时等它关闭
+    if s.has_topmost && s.topmost_obscurer_above && !s.yield_above {
+        return ZAction::RaiseTopmostTaskbar;
     }
     if s.obscurer_above || s.has_topmost {
         // 有普通窗口压住桌宠，或桌宠还占着不该占的 TOPMOST 层
@@ -417,11 +434,43 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_ceiling_wins_over_obscurer() {
-        // 让位窗口在遮挡窗口之下（交错）：优先让位，插到让位窗口正下方
+    fn interleaved_ceiling_below_obscurer_does_not_cap() {
+        // 让位窗口在遮挡窗口之下（交错，如面板被任务管理器盖住）：
+        // 不设天花板，桌宠抬普通层顶部，不被永久压在遮挡之下（stash11）
         let (obscurer, ceiling) = summarize_above(&[Ceiling, Obscurer]);
         assert!(obscurer);
-        assert_eq!(ceiling, Some(0));
+        assert_eq!(ceiling, None);
+        let mut s = base();
+        s.obscurer_above = true;
+        s.ceiling_above = ceiling.is_some();
+        assert_eq!(z_decision(&s), ZAction::RaiseNormalTop);
+        // 面板被用户点到最前（天花板回到遮挡之上）-> 退回面板正下方
+        let (obscurer, ceiling) = summarize_above(&[Obscurer, Ceiling]);
+        assert!(obscurer);
+        assert_eq!(ceiling, Some(1));
+    }
+
+    #[test]
+    fn topmost_obscurer_reraises_within_band() {
+        // 坐任务栏已 TOPMOST、置顶任务管理器压在上面 -> 层内重抬
+        let mut s = base();
+        s.taskbar_guard = true;
+        s.taskbar_intersects = true;
+        s.has_topmost = true;
+        s.topmost_obscurer_above = true;
+        assert_eq!(z_decision(&s), ZAction::RaiseTopmostTaskbar);
+        // 让位浮层开着 -> 等关闭，不盖开始菜单
+        s.yield_above = true;
+        assert_eq!(z_decision(&s), ZAction::None);
+        // 不坐任务栏但已占 TOPMOST 层被压 -> 同样层内重抬
+        let mut s = base();
+        s.has_topmost = true;
+        s.topmost_obscurer_above = true;
+        assert_eq!(z_decision(&s), ZAction::RaiseTopmostTaskbar);
+        // 桌宠不在 TOPMOST 层（关置顶）：不跨层压置顶窗口
+        let mut s = base();
+        s.topmost_obscurer_above = true;
+        assert_eq!(z_decision(&s), ZAction::None);
     }
 
     #[test]

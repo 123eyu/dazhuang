@@ -37,10 +37,11 @@ export function sysinfoSampleView(failCount, hasData) {
   if (hasData) return 'data';
   return failCount >= 3 ? 'failed' : 'loading';
 }
-/** 长按脑袋分发：互动开走按压互动；互动关（总开关或按压关）桌面长按开设置，安卓不变。 */
+/** 长按脑袋分发：互动开走按压互动；互动关（总开关或按压关）桌面长按与身体一致出圆环
+ * （设置从圆环中心进，kaiwen 2026-12-30 纠正，不再直接开设置），安卓不变。 */
 export function headHoldAction({ desktop, interactEnabled, pressEnabled }) {
   if (!desktop) return null;
-  return interactEnabled && pressEnabled ? 'press' : 'open-panel';
+  return interactEnabled && pressEnabled ? 'press' : 'ring';
 }
 /** 电池行文案：电量% + 是否接通电源；无电池台式机显示无电池/交流电不报错。 */
 export function batteryLabel(d) {

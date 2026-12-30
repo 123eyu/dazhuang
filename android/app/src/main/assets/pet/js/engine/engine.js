@@ -9,7 +9,7 @@ import { buildClosedMap, buildClosedGroupsMap, resolveBlinkGroupTiming } from '.
 import { computeAutoFit } from '../matting.js';
 import { computeFrameLayout, projectFramePoint, projectNormPoint, computeEffectMetrics, resolveFxConfig } from '../shared/frame_layout.js';
 import { drawMicroFxRegion, fxRegionActive, isFxTrigger, isMicroOverlayFxMode, defaultTearParticlesSuppressed, isUneditedDefaultTearsRegion, fallbackBoardRegion } from '../shared/micro_fx.js';
-import { perfParticleCount, perfParticleDensity } from '../shared/perf_mode.js';
+import { perfParticleCount, adaptiveFxDensity, fxEmaNext } from '../shared/perf_mode.js';
 import { avoidPool } from '../shared/inst_dedup.js';
 import { resolveInteractSlot } from '../shared/interact_logic.js';
 import { unionBoxes } from '../shared/android_crop.js';
@@ -2136,6 +2136,7 @@ export class Engine {
     if (Math.abs(ws - this.dpr) > 0.01 || Math.abs(webDpr - (this._webDpr || webDpr)) > 0.01) {
       this.resize(true);
     }
+    const _fxT0 = performance.now();
     const dt = this._lastFrameNow
       ? clamp(now - this._lastFrameNow, 0.001, 0.1) : 0.016;
     this._lastFrameNow = now;
@@ -2420,14 +2421,17 @@ export class Engine {
       const _fb = fallbackBoardRegion(_mFxRawRegs, _mFxCfg);
       if (_fb) _mFxRegs.push(_fb);
     }
+    if (!_mFxRegs.length) this.fxAmbientActive = false;
     if (_mFxRegs.length) {
       const phrases = (Array.isArray(this.signPhrases) && this.signPhrases.length) ? this.signPhrases : SIGN_PHRASES;
       const boardTxt = this.board && this.board.text
         ? this.board.text
         : phrases[Math.floor(Math.max(0, now - (this.actT0 || now)) / SIGN_PHRASE_DUR) % phrases.length];
       const fxState = this._fxTriggerState(now);
+      this.fxAmbientActive = false;
       for (const r of _mFxRegs) {
         if (!fxRegionActive(r, fxState, this.fxSwitches)) continue;
+        if (['snow', 'leaves', 'sakura', 'sparkle', 'steam', 'halo', 'breathBubble'].includes(r.mode)) this.fxAmbientActive = true;
         if (r.mode === 'ghost' && this.stage) {
           // 拖拽残影：stage 半透明偏移副本，限 3 重、按拖拽速度反向拖尾，不新增常驻重绘
           const vx = clamp(Number(this.dragVelX) || 0, -1600, 1600);
@@ -2447,7 +2451,7 @@ export class Engine {
           y: headroom + box[1] * petH,
           w: (box[2] - box[0]) * W,
           h: (box[3] - box[1]) * petH,
-        }, now, { boardText: boardTxt, density: perfParticleDensity(this.perfMode) });
+        }, now, { boardText: boardTxt, density: adaptiveFxDensity(this._fxEmaMs || 0, this.perfMode) });
       }
     }
 
@@ -2456,6 +2460,7 @@ export class Engine {
     this._drawOSD(ctx, now);
     ctx.restore();
     this._stageRendered = true;
+    this._fxEmaMs = fxEmaNext(this._fxEmaMs || 0, performance.now() - _fxT0);
   }
 
   isThrowMirrorFrame(meta, frameIdx) {

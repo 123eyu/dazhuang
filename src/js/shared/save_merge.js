@@ -58,7 +58,7 @@ export function diffPanelPatch(baseline, cfg, charState, { reminders = false, ri
     patch.nextRemindId = cur.nextRemindId;
   }
   if (ring) {
-    patch.ring = cur.ring.map(it => ({ kind: it.kind, path: it.path, name: it.name || '' }));
+    patch.ring = cur.ring.map(it => ({ kind: it.kind, path: it.path, name: it.name || '', cmd: it.cmd || '' })); // stash12: cmd 曾被丢，系统命令扇区保存后变无效
   }
   return patch;
 }

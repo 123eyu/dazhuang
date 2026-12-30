@@ -218,6 +218,22 @@ export function selectAllStash(ids) {
   return { selected: [...(ids || [])], anchor: (ids || []).length ? 0 : null };
 }
 
+/** 拖出后误复制抑制（stash10）：只抑制拖出结束后的短窗口点击，带过期时间戳。
+ * 旧版布尔标志靠 invoke 返回后 setTimeout 清除，DoDragDrop 不返回时永久吞点击/多选。 */
+export function dragOutSuppressUntil(endMs, windowMs = 350) {
+  const t = Number(endMs);
+  return (Number.isFinite(t) ? t : 0) + windowMs;
+}
+export function isDragOutClickSuppressed(suppressUntil, nowMs) {
+  return Number(nowMs) < Number(suppressUntil || 0);
+}
+
+/** 入箱提示门控（stash10）：剪贴板复制入箱的「已暂存」提示受剪贴板提醒开关管，
+ * 关时只入箱不弹；截图/拖入等显式操作提示不受影响。 */
+export function shouldShowStashOsd(source, clipEnabled) {
+  return source !== 'clipboard' || !!clipEnabled;
+}
+
 /** 拖出清单：拖的条目在选中集内→拖全部选中（可见顺序）；不在→只拖它自己（单张未选直接拖）。
  * 返回 { ids, imageIds, textIds }，文字由 Rust 拼临时 txt 与图片一起按文件拖出。 */
 export function stashDragPayload(items, selected, dragId) {
@@ -230,5 +246,36 @@ export function stashDragPayload(items, selected, dragId) {
     ids: chosen.map(it => it.id),
     imageIds: chosen.filter(it => it.kind === 'image').map(it => it.id),
     textIds: chosen.filter(it => it.kind === 'text').map(it => it.id),
+  };
+}
+
+/** 外部拖图落点接受判定（stash13）：提示（可见像素命中）亮着松手才入箱；
+ * 提示刚熄灭的短宽限内也接受——松手瞬间轮询先报熄灭、drag-drop 事件
+ * 随后才到的竞态不能把已对准人物的落点吞掉。从未亮过（全程透明区）
+ * 或熄灭已久（拖到透明区停住再松手）不接受。 */
+export function dropInAccept({ badgeOn, badgeOffAtMs, nowMs, graceMs = 350 } = {}) {
+  if (badgeOn) return true;
+  const off = Number(badgeOffAtMs);
+  const now = Number(nowMs);
+  if (!Number.isFinite(off) || off <= 0 || !Number.isFinite(now)) return false;
+  return now - off >= 0 && now - off <= graceMs;
+}
+
+/** 拖图提示气泡定位（stash13）：无虚线框，气泡居中在脑袋锚点正上方。
+ * 输入为画布设备像素口径（与 engine.eyeTopAnchorNorm 同源），
+ * 输出 CSS 像素 left/top，钳制在窗口内不溢出。 */
+export function dropBadgePos({ anchorNx, anchorNy, W, headroom, petH, dpr, badgeW, badgeH, winW, winH } = {}) {
+  const scale = Number(dpr) > 0 ? Number(dpr) : 1;
+  const nx = Math.min(1, Math.max(0, Number(anchorNx) || 0));
+  const ny = Math.min(1, Math.max(0, Number(anchorNy) || 0));
+  const ax = (nx * (Number(W) || 0)) / scale;
+  const ay = ((Number(headroom) || 0) + ny * (Number(petH) || 0)) / scale;
+  const bw = Math.max(0, Number(badgeW) || 0);
+  const bh = Math.max(0, Number(badgeH) || 0);
+  const maxLeft = Math.max(2, (Number(winW) || 0) - bw - 2);
+  const maxTop = Math.max(2, (Number(winH) || 0) - bh - 2);
+  return {
+    left: Math.min(maxLeft, Math.max(2, ax - bw / 2)),
+    top: Math.min(maxTop, Math.max(2, ay - bh - 8)),
   };
 }

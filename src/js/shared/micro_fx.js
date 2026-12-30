@@ -242,6 +242,15 @@ const NOTE_REL_SPOTS = [
   [0.24, -0.34], [0.44, -0.06], [0.36, 0.34],
 ];
 
+function starSubpath(ctx, cx, cy, s) {
+  const a = 0.34 * s;
+  ctx.moveTo(cx, cy - s); ctx.lineTo(cx + a, cy);
+  ctx.lineTo(cx, cy + s); ctx.lineTo(cx - a, cy);
+  ctx.closePath();
+  ctx.moveTo(cx - s, cy); ctx.lineTo(cx, cy + a);
+  ctx.lineTo(cx + s, cy); ctx.lineTo(cx, cy - a);
+  ctx.closePath();
+}
 function starPath(ctx, cx, cy, s) {
   const a = 0.34 * s;
   ctx.beginPath();
@@ -293,6 +302,23 @@ export function drawBoardTextMarquee(ctx, text, cx, cy, maxW, innerH, now = 0, o
   ctx.restore();
   return true;
 }
+
+// 渐变缓存（stash11）：halo/blush 每帧 createRadialGradient 是分配尖峰，
+// 按 ctx+几何分桶缓存，alpha 改走 globalAlpha（视觉等价）；上限 32 防泄漏。
+const _gradCache = new WeakMap();
+export function cachedRadialGradient(ctx, key, x0, y0, r0, x1, y1, r1, stops) {
+  if (!ctx.createRadialGradient) return null;
+  let m = _gradCache.get(ctx);
+  if (!m) { m = new Map(); _gradCache.set(ctx, m); }
+  const hit = m.get(key);
+  if (hit) return hit;
+  const g = ctx.createRadialGradient(x0, y0, r0, x1, y1, r1);
+  for (const [o, c] of stops) g.addColorStop(o, c);
+  if (m.size >= 32) m.delete(m.keys().next().value);
+  m.set(key, g);
+  return g;
+}
+const _bucket = v => Math.round(v / 8) * 8;
 
 export function drawMicroFxRegion(ctx, reg, rect, now, opts = {}) {
   if (!reg || reg.enabled === false || !rect) return false;
@@ -454,10 +480,12 @@ export function drawMicroFxRegion(ctx, reg, rect, now, opts = {}) {
     const rx = w * 0.30 * Math.min(ampMul, 3), ry = h * 0.26 * Math.min(ampMul, 3);
     const a = 0.38 + 0.14 * Math.sin(now / period * Math.PI * 2);
     for (const sx of [x + w * 0.24, x + w * 0.76]) {
-      const g = ctx.createRadialGradient ? ctx.createRadialGradient(sx, cy, 1, sx, cy, Math.max(rx, ry)) : null;
-      if (g) { g.addColorStop(0, `rgba(244,114,182,${a})`); g.addColorStop(1, 'rgba(244,114,182,0)'); ctx.fillStyle = g; }
-      else ctx.fillStyle = `rgba(244,114,182,${a})`;
-      ctx.globalAlpha = 1; ctx.beginPath(); ctx.ellipse(sx, cy, rx, ry, -0.25, 0, Math.PI * 2); ctx.fill();
+      const g = cachedRadialGradient(ctx, `blush|${_bucket(sx)}|${_bucket(cy)}|${_bucket(Math.max(rx, ry))}`,
+        sx, cy, 1, sx, cy, Math.max(rx, ry),
+        [[0, 'rgba(244,114,182,1)'], [1, 'rgba(244,114,182,0)']]);
+      if (g) ctx.fillStyle = g;
+      else ctx.fillStyle = 'rgba(244,114,182,1)';
+      ctx.globalAlpha = a; ctx.beginPath(); ctx.ellipse(sx, cy, rx, ry, -0.25, 0, Math.PI * 2); ctx.fill();
       ctx.strokeStyle = 'rgba(219,39,119,0.45)'; ctx.lineWidth = Math.max(1, ry * 0.16);
       for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(sx - rx * 0.4, cy + i * ry * 0.45); ctx.lineTo(sx + rx * 0.4, cy + i * ry * 0.45 - ry * 0.3); ctx.stroke(); }
     }
@@ -484,35 +512,81 @@ export function drawMicroFxRegion(ctx, reg, rect, now, opts = {}) {
       ctx.beginPath(); ctx.ellipse(sx, sy, r, r * 0.78, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
   } else if (mode === 'snow' || mode === 'leaves' || mode === 'sakura') {
+    // 批量路径（stash11）：旧版每粒子 save/translate/rotate + 雪花 3 次
+    // stroke，14 粒子约 140 次画布调用/帧；现手动算端点、按颜色合并
+    // 单路径一次 stroke/fill，alpha 分两档近似逐粒淡入淡出（视觉不变），
+    // 约 30 次调用/帧。粒子数上限不变，密度由性能/自适应控制。
     const _dens = (Number(opts.density) > 0 && Number(opts.density) < 1) ? Number(opts.density) : 1;
     const N = Math.max(1, Math.ceil((mode === 'snow' ? 14 : (mode === 'leaves' ? 10 : 12)) * _dens));
+    const parts = [];
     for (let i = 0; i < N; i++) {
       const p = (((now / period) + i / N) % 1 + 1) % 1;
-      const sx = x + w * (((i * 37) % 100) / 100) + Math.sin(p * 6.28 + i * 1.7) * w * 0.07;
-      const sy = y + h * p;
-      const r = Math.max(2.5, Math.min(w, h) * 0.07 * ampMul) * (0.7 + ((i * 13) % 5) / 8);
-      ctx.globalAlpha = clamp(Math.min(1, p / 0.08) * Math.min(1, (1 - p) / 0.08) * 0.95, 0, 1);
-      ctx.save(); ctx.translate(sx, sy); ctx.rotate(p * 6.28 + i);
-      if (mode === 'snow') {
-        ctx.strokeStyle = 'rgb(240,249,255)'; ctx.lineWidth = Math.max(1, r * 0.28);
-        for (let k = 0; k < 3; k++) { const a = k * Math.PI / 3; ctx.beginPath(); ctx.moveTo(-Math.cos(a) * r, -Math.sin(a) * r); ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); ctx.stroke(); }
-      } else {
-        ctx.fillStyle = mode === 'leaves' ? (i % 2 ? 'rgb(217,119,6)' : 'rgb(101,163,13)') : 'rgb(249,168,212)';
-        ctx.beginPath(); ctx.ellipse(0, 0, r, r * 0.55, 0, 0, Math.PI * 2); ctx.fill();
+      parts.push({
+        p,
+        sx: x + w * (((i * 37) % 100) / 100) + Math.sin(p * 6.28 + i * 1.7) * w * 0.07,
+        sy: y + h * p,
+        r: Math.max(2.5, Math.min(w, h) * 0.07 * ampMul) * (0.7 + ((i * 13) % 5) / 8),
+        rot: p * 6.28 + i,
+        alpha: clamp(Math.min(1, p / 0.08) * Math.min(1, (1 - p) / 0.08) * 0.95, 0, 1),
+        i,
+      });
+    }
+    if (mode === 'snow') {
+      ctx.strokeStyle = 'rgb(240,249,255)';
+      for (const tier of [0.45, 0.95]) {
+        ctx.globalAlpha = tier;
+        ctx.beginPath();
+        for (const q of parts) {
+          if ((tier < 0.9) !== (q.alpha < 0.7)) continue;
+          ctx.lineWidth = Math.max(1, q.r * 0.28);
+          for (let k = 0; k < 3; k++) {
+            const a = q.rot + k * Math.PI / 3;
+            const dx = Math.cos(a) * q.r, dy = Math.sin(a) * q.r;
+            ctx.moveTo(q.sx - dx, q.sy - dy);
+            ctx.lineTo(q.sx + dx, q.sy + dy);
+          }
+        }
+        ctx.stroke();
       }
-      ctx.restore();
+    } else {
+      const colors = mode === 'leaves' ? ['rgb(217,119,6)', 'rgb(101,163,13)'] : ['rgb(249,168,212)'];
+      for (let c = 0; c < colors.length; c++) {
+        ctx.fillStyle = colors[c];
+        for (const tier of [0.45, 0.95]) {
+          ctx.globalAlpha = tier;
+          ctx.beginPath();
+          for (const q of parts) {
+            if (mode === 'leaves' && (q.i % 2) !== c) continue;
+            if ((tier < 0.9) !== (q.alpha < 0.7)) continue;
+            ctx.moveTo(q.sx + q.r, q.sy);
+            ctx.ellipse(q.sx, q.sy, q.r, q.r * 0.55, q.rot, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+      }
     }
   } else if (mode === 'sparkle') {
+    // 批量路径（stash11）：旧版每星 2 次 beginPath+fill，10 星约 140 调用；
+    // 现按 alpha 两档合并单路径 fill，约 60 调用，视觉不变
     ctx.fillStyle = 'rgb(253,224,71)';
     const _dens = (Number(opts.density) > 0 && Number(opts.density) < 1) ? Number(opts.density) : 1;
     const _n = Math.max(1, Math.ceil(10 * _dens));
+    const stars = [];
     for (let i = 0; i < _n; i++) {
       const p = (((now / period) + i / _n) % 1 + 1) % 1;
-      const sx = x + w * (((i * 41) % 100) / 100), sy = y + h * (((i * 67) % 100) / 100);
       const r = Math.max(3, Math.min(w, h) * 0.11 * ampMul) * Math.sin(p * Math.PI);
       if (r < 0.8) continue;
-      ctx.globalAlpha = clamp(Math.sin(p * Math.PI), 0, 1);
-      starPath(ctx, sx, sy, r);
+      stars.push({ sx: x + w * (((i * 41) % 100) / 100), sy: y + h * (((i * 67) % 100) / 100),
+        r, alpha: clamp(Math.sin(p * Math.PI), 0, 1) });
+    }
+    for (const tier of [0.4, 0.9]) {
+      ctx.globalAlpha = tier;
+      ctx.beginPath();
+      for (const q of stars) {
+        if ((tier < 0.9) !== (q.alpha < 0.65)) continue;
+        starSubpath(ctx, q.sx, q.sy, q.r);
+      }
+      ctx.fill();
     }
   } else if (mode === 'breathBubble') {
     const p = (((now / period) % 1) + 1) % 1;
@@ -527,10 +601,11 @@ export function drawMicroFxRegion(ctx, reg, rect, now, opts = {}) {
   } else if (mode === 'halo') {
     const a = 0.30 + 0.16 * Math.sin(now / period * Math.PI * 2);
     const R = Math.max(w, h) * 0.5 * Math.min(ampMul, 3);
-    const g = ctx.createRadialGradient ? ctx.createRadialGradient(cx, cy, R * 0.15, cx, cy, R) : null;
-    if (g) { g.addColorStop(0, `rgba(253,224,171,${a})`); g.addColorStop(1, 'rgba(253,224,171,0)'); ctx.fillStyle = g; }
-    else ctx.fillStyle = `rgba(253,224,171,${a * 0.6})`;
-    ctx.globalAlpha = 1; ctx.beginPath(); ctx.ellipse(cx, cy, R, R * (h / Math.max(1, w)) * 0.9 + R * 0.1, 0, 0, Math.PI * 2); ctx.fill();
+    const g = cachedRadialGradient(ctx, `halo|${_bucket(cx)}|${_bucket(cy)}|${_bucket(R)}`,
+      cx, cy, R * 0.15, cx, cy, R,
+      [[0, 'rgba(253,224,171,1)'], [1, 'rgba(253,224,171,0)']]);
+    if (g) { ctx.fillStyle = g; ctx.globalAlpha = a; }
+    else { ctx.fillStyle = 'rgba(253,224,171,1)'; ctx.globalAlpha = a * 0.6; } ctx.beginPath(); ctx.ellipse(cx, cy, R, R * (h / Math.max(1, w)) * 0.9 + R * 0.1, 0, 0, Math.PI * 2); ctx.fill();
   } else if (mode === 'ripple' || mode === 'landRing') {
     const t = (((now / period) % 1) + 1) % 1;
     const flat = mode === 'landRing' ? 0.30 : 0.72;

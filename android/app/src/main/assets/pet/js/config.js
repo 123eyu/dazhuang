@@ -470,7 +470,7 @@ export const DEFAULTS = {
     // 暂存箱：自动监听复制文字/图片、截图入箱；上限用户自设不钳制，默认文字 20 条/图片 10 张
     stash_enabled: 1, stash_text: 1, stash_image: 1, stash_shot: 1, stash_paused: 0,
     stash_text_max: STASH_TEXT_MAX_DEFAULT, stash_image_max: STASH_IMAGE_MAX_DEFAULT,
-    stash_key: 'Alt+V', stash_middle: 1, middle_action: 'stash', stash_ring: 0,
+    stash_key: 'Alt+V', stash_middle: 1, middle_action: 'stash', stash_ring: 0, stash_direct_paste: 1,
     music_peak: 0.003, skin: DEFAULT_SKIN, sock_black: 1,
     action: 'glance', backlight: 30,
     autostart: 1, beta_update: 0,
@@ -516,7 +516,7 @@ export const DEFAULTS = {
 const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay',
-  'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring', 'hover_info']);
+  'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring', 'stash_direct_paste', 'hover_info']);
 const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
@@ -1061,6 +1061,7 @@ export function serializeConfig(cfg) {
   push('middle_action', resolveMiddleAction(p));
   push('stash_middle', resolveMiddleAction(p) === 'off' ? '0' : '1');
   push('stash_ring', p.stash_ring ? '1' : '0');
+  push('stash_direct_paste', p.stash_direct_paste !== 0 ? '1' : '0');
   push('key_log', p.key_log ? '1' : '0');
   push('typing_hold', String(normalizeTypingHold(p.typing_hold)));
   push('shot_hold', String(normalizeShotHold(p.shot_hold)));

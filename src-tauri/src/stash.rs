@@ -478,5 +478,9 @@ pub fn drag_out_files(cfg_path: &Path, ids: &[String]) -> Result<Vec<PathBuf>, S
     if files.is_empty() {
         return Err("没有可拖出的条目（可能已被删除）".into());
     }
+    // CF_HDROP 必须是绝对路径：相对路径到目标进程按其 cwd 解析会丢文件（stash10）
+    let files = files.into_iter()
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .collect();
     Ok(files)
 }

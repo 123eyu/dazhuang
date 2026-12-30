@@ -1038,3 +1038,6 @@ dialog.modal-dialog.help-dialog .modal-body {
     inset: -11px -3px;
   }
 }
+
+/* 暂存行原生 img 拖拽只带单图，关掉走 OLE 多文件拖出（stash10） */
+.stash-row img { -webkit-user-drag: none; user-select: none; }

@@ -77,8 +77,8 @@ ok(panelIndex.includes("applyDprZoom._mql.removeEventListener('change', applyDpr
 const zlogic = read('src-tauri/src/zorder_logic.rs');
 ok(lib.includes('mod zorder_logic;'), 'lib.rs 挂载 zorder_logic 纯逻辑模块');
 ok(win.includes('use crate::zorder_logic::{'), 'win.rs 使用 zorder_logic 决策表');
-ok(win.includes('fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool)'), 'win.rs 扫描桌宠上方窗口分类并报让位浮层 yield_above');
-ok(win.includes('let (obscurer_above, ceiling_hwnd, yield_above) = scan_above_pet(pet_hwnd, &pet_r);'), 'yield_above 进入 Z 序决策表');
+ok(win.includes('fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool, bool)'), 'win.rs 扫描桌宠上方窗口分类并报让位浮层 yield_above 与 topmost 遮挡');
+ok(win.includes('topmost_obscurer_above'), 'yield_above/topmost 遮挡进入 Z 序决策表');
 ok(win.includes('!is_z_exempt_class(&cls)') && win.includes('(is_z_yield_overlay_class(&cls) || popup_owned)'),
   'yield_above 只认让位浮层类或 owned popup 且排除豁免类');
 ok(!win.includes('menu_above') && !zlogic.includes('menu_above'), '旧 menu_above 已扩义为 yield_above，无残留');
@@ -118,8 +118,8 @@ function summarize(kinds) {
   const top = kinds.lastIndexOf('Obscurer');
   let ceiling = -1;
   if (top >= 0) {
+    // stash11：天花板在遮挡之下（面板被任务管理器盖住）不封顶
     ceiling = kinds.findIndex((k, i) => i > top && k === 'Ceiling');
-    if (ceiling < 0) ceiling = kinds.indexOf('Ceiling');
   } else {
     ceiling = kinds.indexOf('Ceiling');
   }
@@ -130,17 +130,20 @@ function decision(s) {
   if (s.fullscreen) return 'DemoteOnly';
   if (s.dockTopmost) return 'JustAboveDock';
   if (s.guard && s.taskbarIntersects) {
-    if (s.hasTopmost && !s.behindTaskbar) return 'None';
+    if (s.hasTopmost && !s.behindTaskbar) {
+      return (s.topmostObscurer && !s.yieldAbove) ? 'RaiseTopmostTaskbar' : 'None';
+    }
     if (!s.yieldAbove) return 'RaiseTopmostTaskbar';
     if (s.hasTopmost) return 'None';
   }
+  if (s.hasTopmost && s.topmostObscurer && !s.yieldAbove) return 'RaiseTopmostTaskbar';
   if (s.obscurer || s.hasTopmost) return s.ceiling ? 'RaiseBelowCeiling' : 'RaiseNormalTop';
   return 'None';
 }
 const S = (over = {}) => Object.assign({
   dragging: false, fullscreen: false, dockTopmost: false, guard: false,
   taskbarIntersects: false, behindTaskbar: false, yieldAbove: false,
-  hasTopmost: false, obscurer: false, ceiling: false,
+  hasTopmost: false, obscurer: false, ceiling: false, topmostObscurer: false,
 }, over);
 // Rust 决策分支与转写逐条对应（防漂移）
 for (const frag of ['if s.dragging {', 'if s.fullscreen_same_monitor {', 'if s.dock_topmost {',
@@ -222,10 +225,18 @@ ok(decision(S({ obscurer: true })) === 'RaiseNormalTop', '吸附普通窗口时�
 ok(decision(S({ dragging: true, obscurer: true })) === 'None', '拖拽途中不干扰层级');
 ok(classify('Tauri Window', { ours: true }) === 'Ceiling', '设置面板作天花板，桌宠不盖面板');
 ok(classify('Chrome_WidgetWin_1', { overlaps: false }) === 'Ignore', '不重叠的普通窗口不触发抬升');
-// 交错：让位窗口在遮挡窗口之下时优先让位
-{
-  const sum = summarize(['Ceiling', 'Obscurer']);
-  ok(sum.obscurer && sum.ceiling === 0, '交错情形优先让位（插到天花板正下方）');
-}
+// 交错旧口径（优先让位封顶）已被 stash11 取代：面板被任务管理器盖住时
+// 封顶会让桌宠永久沉底，见文件末尾 stash11 序列。
 
 console.log(`test_win_zorder_logic: ${n} assertions passed`);
+
+// stash11 序列：面板开着被任务管理器盖住（天花板在遮挡之下）-> 不封顶抬普通层顶部
+{
+  const sum = summarize(['Ceiling', 'Obscurer']);
+  ok(sum.obscurer && sum.ceiling === null, 'stash11 面板被盖住时天花板不封顶');
+  ok(decision(S({ obscurer: true, ceiling: sum.ceiling !== null })) === 'RaiseNormalTop',
+    'stash11 桌宠抬普通层顶部不被任务管理器永久压住');
+  ok(decision(S({ guard: true, taskbarIntersects: true, hasTopmost: true, topmostObscurer: true })) === 'RaiseTopmostTaskbar',
+    'stash11 置顶任务管理器压住已 TOPMOST 桌宠 -> 层内重抬');
+  ok(decision(S({ topmostObscurer: true })) === 'None', 'stash11 关置顶不跨层压置顶窗口');
+}

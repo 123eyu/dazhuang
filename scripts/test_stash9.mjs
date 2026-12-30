@@ -57,7 +57,7 @@ ok(win.includes('DoDragDrop') && win.includes('CF_HDROP: u16 = 15') && win.inclu
 ok(win.includes('DROPEFFECT_COPY') && !win.includes('DROPEFFECT_MOVE'), '只复制不移动（不删条目）');
 ok(stashRs.includes('pub fn drag_out_files') && stashRs.includes('dragout'), '文字拼临时 txt');
 ok(stashRs.includes('"gif"') && cargo.includes('"gif"'), 'gif 拖入已加');
-ok(drawer.includes('applyStashSelect') && drawer.includes('stashDragOut') && drawer.includes('dragOutSuppressClick'), '抽屉多选拖出+抑制误复制');
+ok(drawer.includes('applyStashSelect') && drawer.includes('stashDragOut') && drawer.includes('dragOutSuppressUntil'), '抽屉多选拖出+抑制误复制');
 ok(page.includes('applyStashSelect') && page.includes('stashDragOut'), '面板暂存页多选拖出');
 ok(bridge.includes("invoke('stash_drag_out'"), 'bridge 拖出');
 ok(drawer.includes("picked = { selected: [], anchor: null }"), 'Esc/关抽屉清选');

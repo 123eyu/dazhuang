@@ -17,7 +17,7 @@ import { perfModeOn, perfBusy, perfTickDelayMs, perfRenderInterval, perfPollInte
 import { devOverlayOn, devOverlayRects, drawDevOverlay, devHeadOverlay, ringDevGeometry } from '../shared/dev_overlay.js';
 import { statSaveDue, snapshotUnchanged, persistDelaySec } from '../shared/persist_logic.js';
 import { CROP_MARGIN, visibleBoxRect, unionBoxes } from '../shared/android_crop.js';
-import { stashEntryAction, visibleAnchorRect } from '../shared/stash_logic.js';
+import { stashEntryAction, visibleAnchorRect, shouldShowStashOsd, dropInAccept, dropBadgePos } from '../shared/stash_logic.js';
 import { createHoverInfoState, stepHoverInfo, headHoldAction } from '../shared/hover_info.js';
 
 // 只有桌面端常驻旋转留白；移动端每帧扩窗会让悬浮窗在拖拽中抖动、偏离手指
@@ -894,26 +894,84 @@ export function bindEvents() {
       else bridge.openPanel('look');
     }
   }, true);
-  // 图片文件拖到大壮身上存入暂存箱（Tauri 原生拖放事件；悬停高亮提示）
+  // 图片文件拖到大壮身上存入暂存箱（Tauri 原生拖放事件；脑袋上方气泡提示，无虚线框）
   if (bridge.isDesktop()) {
     const dropBadge = document.createElement('div');
-    dropBadge.textContent = '松手存入暂存箱';
-    dropBadge.style.cssText = 'position:fixed;left:50%;top:8px;transform:translateX(-50%);'
+    dropBadge.textContent = '松开存到暂存区';
+    dropBadge.style.cssText = 'position:fixed;left:50%;top:8px;'
       + 'background:rgba(37,99,235,.92);color:#fff;font-size:12px;padding:4px 12px;'
       + 'border-radius:999px;pointer-events:none;display:none;z-index:99;white-space:nowrap';
     document.body.appendChild(dropBadge);
-    bridge.on('tauri://drag-enter', () => {
-      if (S.cfg && S.cfg.pet.stash_enabled !== 0) dropBadge.style.display = 'block';
+    // stash13：提示状态同时是落点接受判据（可见像素上松手才入箱）
+    let dropBadgeOn = false;
+    let dropBadgeOffAt = 0;
+    let dropBadgeTimer = 0;
+    const placeDropBadge = () => {
+      try {
+        const anchor = typeof engine.eyeTopAnchorNorm === 'function'
+          ? engine.eyeTopAnchorNorm(now(), 0.5, 0.25) : { nx: 0.5, ny: 0.25 };
+        const pos = dropBadgePos({
+          anchorNx: anchor.nx, anchorNy: anchor.ny,
+          W: engine.W, headroom: engine.headroom, petH: engine.petH, dpr: engine.dpr || 1,
+          badgeW: dropBadge.offsetWidth, badgeH: dropBadge.offsetHeight,
+          winW: window.innerWidth, winH: window.innerHeight,
+        });
+        dropBadge.style.left = pos.left + 'px';
+        dropBadge.style.top = pos.top + 'px';
+      } catch (_) { /* 定位失败保留上次位置，提示仍可见 */ }
+    };
+    const showDropBadge = on => {
+      if (on && !dropBadgeOn) {
+        dropBadgeOn = true;
+        dropBadge.style.display = 'block';
+        placeDropBadge();
+        // 动作切换/头部移动时气泡跟随脑袋；只在提示期间低频重定位
+        dropBadgeTimer = setInterval(placeDropBadge, 120);
+      } else if (!on && dropBadgeOn) {
+        dropBadgeOn = false;
+        dropBadgeOffAt = Date.now();
+        dropBadge.style.display = 'none';
+        clearInterval(dropBadgeTimer);
+        dropBadgeTimer = 0;
+      }
+    };
+    // stash12：Windows 提示只由 drop-hover（可见像素命中）驱动，
+    // 透明区不提示；非 Windows 无像素轮询，保留 drag-enter 兜底
+    const _isWin = !!(bridge.info && bridge.info.platform === 'windows');
+    if (!_isWin) {
+      bridge.on('tauri://drag-enter', () => {
+        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true);
+      });
+      bridge.on('tauri://drag-over', () => {
+        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true);
+      });
+    }
+    bridge.on('tauri://drag-leave', () => showDropBadge(false));
+    // 外部拖拽悬停（stash11）：轮询在光标进入桌宠矩形时取消穿透并通知，
+    // OLE 拖放目标选中前先给可见提示；拖离/松手关闭
+    bridge.on('drop-hover', p => {
+      if (p && p.label && p.label !== LABEL) return;
+      showDropBadge(!!(p && p.on) && S.cfg && S.cfg.pet.stash_enabled !== 0);
     });
-    bridge.on('tauri://drag-leave', () => { dropBadge.style.display = 'none'; });
     bridge.on('tauri://drag-drop', async p => {
-      dropBadge.style.display = 'none';
+      // stash13：Windows 落点把关——提示亮着（可见像素上）或刚熄灭宽限内才入箱，
+      // 全程透明区松手不入（取消穿透提前到窗口矩形只是给 OLE 注册留时间）
+      const accept = !_isWin || dropInAccept({
+        badgeOn: dropBadgeOn, badgeOffAtMs: dropBadgeOffAt, nowMs: Date.now(),
+      });
+      showDropBadge(false);
+      dropBadgeOffAt = 0;
+      if (!accept) return;
       if (!S.cfg || S.cfg.pet.stash_enabled === 0) return;
-      const paths = (p && p.paths) || [];
+      const paths = (p && (p.paths || (p.payload && p.payload.paths))) || [];
       if (!paths.length) return;
       const res = await bridge.stashAddFiles(paths);
-      if (res && res.added > 0) engine.setOSD('info', `已暂存 ${res.added} 张图片`, 0, 2.2);
-      else if (res && res.errors && res.errors.length) {
+      if (res && res.added > 0) {
+        let msg = `已暂存 ${res.added} 张图片`;
+        if (res.existing) msg += `，${res.existing} 张已在箱里`;
+        if (res.errors && res.errors.length) msg += `，${res.errors.length} 张失败`;
+        engine.setOSD('info', msg, 0, 2.6);
+      } else if (res && res.errors && res.errors.length) {
         engine.setOSD('info', res.errors[0], 0, 2.6);
       } else engine.setOSD('info', '图片已在暂存箱里', 0, 2.0);
     });
@@ -945,9 +1003,15 @@ export function bindEvents() {
   });
   bridge.on('stash-changed', p => {
     if (!IS_MAIN || !p || (p.kind !== 'text' && p.kind !== 'image')) return;
+    // 剪贴板提醒关：复制入箱只存不弹「已暂存」（stash10）；截图/拖入显式操作照常提示
+    if (!shouldShowStashOsd(p.source, S.cfg && S.cfg.pet && S.cfg.pet.clip)) return;
     // 全屏/隐藏/拖拽/提醒/圆环时只存不弹，不打扰
     if (S.hidden || S.fullscreen || S.dragging || S.remind || S.ring) return;
     engine.setOSD('info', p.kind === 'image' ? '图片已暂存' : '已暂存', 0, 1.6);
+  });
+  bridge.on('stash-paste-result', p => {
+    if (!IS_MAIN) return;
+    engine.setOSD('info', p && p.ok ? '已粘贴' : '已复制，目标窗口不在了请手动粘贴', 0, 2.0);
   });
   bridge.on('stash-paused', p => {
     if (S.cfg && S.cfg.pet && p) S.cfg.pet.stash_paused = p.paused ? 1 : 0;
@@ -1483,6 +1547,7 @@ export function perfState() {
     remind: S.remind, show: S.show, hoverPreview: S.hoverPreview,
     previewActive: !!(S.previewUntil && now() < S.previewUntil),
     say: engine.say, particlesActive: !!(engine.particles && engine.particles.length),
+    fxAmbient: !!engine.fxAmbientActive,
   });
   return { on, busy };
 }
@@ -1760,25 +1825,13 @@ export function tickInner(tIn) {
     // 头部按压互动进行中取消圆环计时，避免与按压冲突
     if (_headHold === 'press') {
       cancelHold();
-    } else if (_headHold === 'open-panel') {
-      // 互动关：长按脑袋调出设置（与长按身体圆环中心同入口，stash7）；安卓不变
-      if (!S._ringTried && t - S.holdStartAt >= RING_DELAY
-        && !(S.dragGrab && S.dragGrab.moved)) {
-        S._ringTried = true;
-        const grab = S.dragGrab;
-        cancelHold();
-        if (grab && !grab.moved && Number.isFinite(grab.startX) && Number.isFinite(grab.startY)) {
-          moveWindow(grab.startX, grab.startY);
-        }
-        abortDrag();
-        bridge.openPanel('look');
-      }
     } else {
+      // 互动关长按脑袋与身体一致出圆环（stash10 纠正 stash7 直开设置）；安卓不变
       const el = t - S.holdStartAt;
       // 桌面端：按住身体 0.35 秒且没怎么移动 → 展开圆环快捷菜单（已取消桌面 3 秒长按打开设置）
       // 头部按下优先给按压互动，不展开圆环；身体按下照旧
       if (!S.ring && !S._ringTried && el >= RING_DELAY && !(S.dragGrab && S.dragGrab.moved)
-        && !interactHeadPress()
+        && (!interactHeadPress() || _headHold === 'ring')
         && bridge.isDesktop() && S.cfg.pet.ring_menu) {
         S._ringTried = true;
         bridge.cursorPos().then(cur => {

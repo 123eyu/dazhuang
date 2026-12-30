@@ -57,6 +57,11 @@ mod platform {
     pub fn known_folder_path(_kind: &str) -> Option<std::path::PathBuf> { None }
     pub fn shutdown_hooks() {}
     pub fn drag_out_files(_paths: &[std::path::PathBuf]) -> Result<bool, String> { Err("当前平台不支持拖出".into()) }
+    pub fn set_drag_out_active(_on: bool) {}
+    pub fn focus_window(_hwnd: isize) -> bool { false }
+    pub fn send_ctrl_v() -> bool { false }
+    pub fn z_diag() -> String { String::new() }
+    pub fn foreground_hwnd() -> isize { 0 }
 }
 
 use serde::Serialize;
@@ -138,6 +143,8 @@ pub struct AppState {
     pub stash_drawer_open: AtomicBool,
     pub stash_drawer_gen: AtomicU64,
     pub stash_drawer_opened_ms: AtomicU64,
+    /// 打开抽屉前的前台窗口（点击直达粘贴目标，stash11）；0=无
+    pub stash_paste_target: std::sync::atomic::AtomicIsize,
     /// 飞袜窗口来源仲裁（M17）：单 sock 窗口多只桌宠共用，记录当前
     /// owner 窗口 label 与代次；非 owner 的 hide/move 不得干扰在飞的袜子
     pub sock_owner: Mutex<Option<(String, u64)>>,
@@ -198,6 +205,7 @@ impl AppState {
             stash_drawer_open: AtomicBool::new(false),
             stash_drawer_gen: AtomicU64::new(0),
             stash_drawer_opened_ms: AtomicU64::new(0),
+            stash_paste_target: std::sync::atomic::AtomicIsize::new(0),
             sock_owner: Mutex::new(None),
             shot: Mutex::new(None),
             pin_images: Mutex::new(HashMap::new()),
@@ -3502,7 +3510,12 @@ fn register_stash_hotkey(app: AppHandle, state: State<AppState>, accel: String) 
 }
 
 fn emit_stash_changed(app: &AppHandle, kind: &str) {
-    let payload = serde_json::json!({ "kind": kind });
+    emit_stash_changed_source(app, kind, "");
+}
+
+/// source: clipboard | shot | drop（前端据此门控「已暂存」提示，stash10）
+fn emit_stash_changed_source(app: &AppHandle, kind: &str, source: &str) {
+    let payload = serde_json::json!({ "kind": kind, "source": source });
     for label in ["pet", "panel", "stash"] {
         let _ = app.emit_to(label, "stash-changed", payload.clone());
     }
@@ -3521,19 +3534,81 @@ async fn stash_copy(state: State<'_, AppState>, id: String) -> Result<(), String
         .map_err(|e| e.to_string())?
 }
 
+/// 点击直达粘贴（stash11）：复制 -> 关抽屉 -> 恢复打开抽屉前的目标窗口
+/// 焦点 -> 模拟 Ctrl+V 到光标处。开关 stash_direct_paste 关、目标已关/
+/// 焦点恢复失败/SendInput 失败时只复制并返回原因。密码本不走此命令，
+/// 永不自动粘贴。返回 "pasted" | "copied" | "copied-no-target"。
+#[tauri::command]
+async fn stash_copy_paste(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let cfg = state.cfg_path().clone();
+    let cfg2 = cfg.clone();
+    tauri::async_runtime::spawn_blocking(move || stash::copy_item(&cfg2, &id))
+        .await
+        .map_err(|e| e.to_string())??;
+    let direct = std::fs::read_to_string(&cfg)
+        .map(|t| ini_bool(&t, "stash_direct_paste", true))
+        .unwrap_or(true);
+    if !direct {
+        return Ok("copied".into());
+    }
+    let target = state.stash_paste_target.load(Ordering::SeqCst);
+    close_stash_drawer(&app);
+    if target == 0 {
+        return Ok("copied-no-target".into());
+    }
+    // 等抽屉隐藏/焦点洗牌落定再恢复目标焦点，避免粘贴打进抽屉
+    std::thread::sleep(Duration::from_millis(70));
+    #[cfg(windows)]
+    {
+        if !platform::focus_window(target) {
+            let _ = app.emit_to("pet", "stash-paste-result", serde_json::json!({ "ok": false }));
+            return Ok("copied-no-target".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        // 发送前再核前台仍是目标，防 40ms 内用户切窗把内容打错地方
+        if platform::foreground_hwnd() != target {
+            return Ok("copied-no-target".into());
+        }
+        if platform::send_ctrl_v() {
+            let _ = app.emit_to("pet", "stash-paste-result", serde_json::json!({ "ok": true }));
+            return Ok("pasted".into());
+        }
+        let _ = app.emit_to("pet", "stash-paste-result", serde_json::json!({ "ok": false }));
+        return Ok("copied-no-target".into());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok("copied".into())
+    }
+}
 
-/// 暂存拖出（stash9）：选中条目按系统文件列表拖放（图片原文件 + 文字临时 txt）。
-/// 拖放期间复用抽屉 dragging 标志防失焦秒关；结束写 drag_ended 走 500ms 宽限，
-/// 之后恢复失焦关闭。拖出不删除条目。async 命令在阻塞线程跑 DoDragDrop，不堵主线程建窗路径。
+
+/// 暂存拖出（stash9，stash10 修）：选中条目按系统文件列表拖放（图片原文件 + 文字临时 txt）。
+/// DoDragDrop 必须在 UI 主线程跑：stash9 放阻塞线程，OLE 模态泵收不到鼠标释放，
+/// 放下后不返回，前端抑制点击标志永不清（点复制/多选全死）。主线程模态泵是 OLE 标准路径。
+/// 拖放期间抽屉 dragging 防失焦秒关 + 桌宠保层；结束写 drag_ended 走 500ms 宽限。
+/// 所有路径（成功/取消/失败/调度失败）都复位标志。拖出不删除条目。
 #[tauri::command]
 async fn stash_drag_out(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> Result<bool, String> {
     let cfg = state.cfg_path().clone();
     let files = stash::drag_out_files(&cfg, &ids)?;
     let st = app.state::<AppState>();
     st.stash_drawer_dragging.store(true, Ordering::SeqCst);
-    let res = tauri::async_runtime::spawn_blocking(move || platform::drag_out_files(&files))
+    platform::set_drag_out_active(true);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
+    let scheduled = app.run_on_main_thread(move || {
+        let _ = tx.send(platform::drag_out_files(&files));
+    });
+    let res = match scheduled {
+        Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+            rx.recv().map_err(|e| format!("拖放通道中断: {e}"))?
+        })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?,
+        Err(e) => Err(format!("拖放调度失败: {e}")),
+    };
+    platform::set_drag_out_active(false);
     st.stash_drawer_dragging.store(false, Ordering::SeqCst);
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3852,14 +3927,15 @@ async fn stash_add_image(
     let cfg = state.cfg_path().clone();
     let rgba = rgba_ref.clone();
     let src = if source.is_empty() { "drop".to_string() } else { source };
+    let src2 = src.clone();
     let added = tauri::async_runtime::spawn_blocking(move || {
-        stash::add_image_rgba(&cfg, w, h, &rgba, &src, "", tmax, imax)
+        stash::add_image_rgba(&cfg, w, h, &rgba, &src2, "", tmax, imax)
     })
     .await
     .map_err(|e| e.to_string())??;
     let is_new = matches!(added, stash::AddResult::New(_));
     if is_new {
-        emit_stash_changed(&app, "image");
+        emit_stash_changed_source(&app, "image", &src);
     }
     Ok(is_new)
 }
@@ -3876,24 +3952,31 @@ async fn stash_add_files(
     }
     let (tmax, imax) = stash_limits_from_ini(&text);
     let cfg = state.cfg_path().clone();
-    let (added, errors) = tauri::async_runtime::spawn_blocking(move || {
+    let (added, existing, errors) = tauri::async_runtime::spawn_blocking(move || {
         let mut added = 0;
+        let mut existing = 0;
         let mut errors = Vec::new();
+        // stash12：整批一次全入——本批张数超过图片上限时本批不被淘汰
+        // 挤掉（有效上限抬到批大小），下次入箱再按上限淘汰最旧；
+        // 单张失败只记 errors 不拖垮整批；同批重复路径去重照常
+        let imax_eff = imax.max(paths.len() as u64);
+        let mut seen = std::collections::HashSet::new();
         for p in &paths {
-            match stash::add_image_file(&cfg, Path::new(p), tmax, imax) {
+            if !seen.insert(p.clone()) { existing += 1; continue; }
+            match stash::add_image_file(&cfg, Path::new(p), tmax, imax_eff) {
                 Ok(stash::AddResult::New(_)) => added += 1,
-                Ok(stash::AddResult::Existing) => {}
+                Ok(stash::AddResult::Existing) => existing += 1,
                 Err(e) => errors.push(e),
             }
         }
-        (added, errors)
+        (added, existing, errors)
     })
     .await
     .map_err(|e| e.to_string())?;
     if added > 0 {
-        emit_stash_changed(&app, "image");
+        emit_stash_changed_source(&app, "image", "drop");
     }
-    Ok(serde_json::json!({ "added": added, "errors": errors }))
+    Ok(serde_json::json!({ "added": added, "existing": existing, "errors": errors }))
 }
 
 /// 托盘/面板共用：暂停或恢复自动监听，写回 ini 并同步开关。
@@ -3985,6 +4068,22 @@ fn now_ms() -> u64 {
 }
 
 fn open_stash_drawer(app: &AppHandle) -> Result<(), String> {
+    // 记录打开抽屉前的前台窗口作直达粘贴目标（stash11）；
+    // 前台是本应用窗口（面板/桌宠）时不覆盖旧目标
+    #[cfg(windows)]
+    {
+        let fg = platform::foreground_hwnd();
+        if fg != 0 {
+            let ours = app.webview_windows().values().any(|w| {
+                w.hwnd().map(|h| h.0 as isize).unwrap_or(0) == fg
+            });
+            if !ours {
+                app.state::<AppState>()
+                    .stash_paste_target
+                    .store(fg, Ordering::SeqCst);
+            }
+        }
+    }
     {
         let st = app.state::<AppState>();
         st.stash_drawer_open.store(true, Ordering::SeqCst);
@@ -4217,6 +4316,8 @@ fn spawn_poller(app: AppHandle) {
         let mut sleep_ms: u64 = 33;
         let mut last_any_visible: Option<bool> = None;
         let mut prev_any_inside = false;
+        let mut prev_drop_hover: HashMap<String, bool> = HashMap::new();
+        let mut z_diag_tick: u32 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(sleep_ms));
             let state = app.state::<AppState>();
@@ -4392,10 +4493,44 @@ fn spawn_poller(app: AppHandle) {
                     press_inside.insert(label.clone(), take);
                 }
                 let held_inside = press_inside.get(label).copied().unwrap_or(false);
+                // 外部拖拽（从资源管理器拖图片文件进来，stash11）：按下不在
+                // 人物上、按住中光标进入桌宠窗口矩形时临时取消穿透，
+                // 否则 OLE 拖放目标永远选不中桌宠、直接穿透到下面窗口，
+                // Tauri drag-enter/drop 事件根本不触发。源应用持有鼠标捕获，
+                // 取消穿透不会抢点击；拖离/松手恢复像素穿透。
+                // stash12：提示只在人物可见像素（opaque）上出现，
+                // 透明区不提示（kaiwen 明确要求）。
+                // stash13：取消穿透（drop_arm）提前到光标进入窗口矩形——
+                // stash12 等光标压到可见像素才取消穿透，OLE 拖放目标来不及
+                // 重新命中注册，用户一松手落点仍归下面窗口，单张也拖不进去。
+                // 提前取消只为给 OLE 注册留出移动距离；透明区松手是否入箱
+                // 由前端按提示状态把关（dropInAccept），透明区仍不入箱。
+                let drop_hover = lbtn
+                    && !held_inside
+                    && opaque
+                    && state.stash_on.load(Ordering::Relaxed);
+                let drop_arm = lbtn
+                    && !held_inside
+                    && inside
+                    && state.stash_on.load(Ordering::Relaxed);
+                if prev_drop_hover.get(label).copied().unwrap_or(false) != drop_hover {
+                    prev_drop_hover.insert(label.clone(), drop_hover);
+                    let _ = app.emit_to(
+                        label,
+                        "drop-hover",
+                        serde_json::json!({ "on": drop_hover, "label": label }),
+                    );
+                }
                 // 按住期间只认「按下那一刻是否压在人物上」：拖拽时窗口跟着光标跑，
                 // 光标必然会有几帧落在人物轮廓外，若这时按当前像素判穿透，
                 // 窗口立刻变成点击穿透，前端收不到 pointermove/pointerup，人就彻底拖不动了
-                let ignore = if lbtn { !held_inside } else { !opaque };
+                let ignore = if drop_arm {
+                    false
+                } else if lbtn {
+                    !held_inside
+                } else {
+                    !opaque
+                };
                 if last_ignore.get(label) != Some(&ignore) {
                     if win.set_ignore_cursor_events(ignore).is_ok() {
                         #[cfg(windows)]
@@ -4419,6 +4554,29 @@ fn spawn_poller(app: AppHandle) {
             lbtn_prev = btn_now;
             if !btn_now {
                 press_inside.clear();
+                for (label, on) in prev_drop_hover.iter_mut() {
+                    if *on {
+                        *on = false;
+                        let _ = app.emit_to(
+                            label.as_str(),
+                            "drop-hover",
+                            serde_json::json!({ "on": false, "label": label }),
+                        );
+                    }
+                }
+            }
+            // 开发者模式开时每约 2 秒落一行 Z 序诊断（stash11 可判读证据）
+            #[cfg(windows)]
+            {
+                z_diag_tick = z_diag_tick.wrapping_add(1);
+                if z_diag_tick % 60 == 0 {
+                    let dev = std::fs::read_to_string(state.cfg_path())
+                        .map(|t| ini_bool(&t, "dev_overlay", false))
+                        .unwrap_or(false);
+                    if dev {
+                        log_line(state.cfg_path(), &format!("z-diag {}", platform::z_diag()));
+                    }
+                }
             }
         }
     });
@@ -4716,7 +4874,7 @@ fn spawn_clipboard(app: AppHandle) {
                         if let Ok(stash::AddResult::New(_)) =
                             stash::add_text(st.cfg_path(), &text, "clipboard", tmax, imax)
                         {
-                            emit_stash_changed(&app, "text");
+                            emit_stash_changed_source(&app, "text", "clipboard");
                         }
                     }
                     if text.chars().count() <= 500 && !stash::is_suppressed(&text) {
@@ -4746,7 +4904,7 @@ fn spawn_clipboard(app: AppHandle) {
                             tmax,
                             imax,
                         ) {
-                            emit_stash_changed(&app, "image");
+                            emit_stash_changed_source(&app, "image", "clipboard");
                         }
                     }
                 }
@@ -5078,6 +5236,7 @@ pub fn run() {
             register_stash_hotkey,
             stash_list,
             stash_copy,
+            stash_copy_paste,
             vault_status,
             vault_setup,
             vault_unlock,

@@ -43,11 +43,11 @@ ok(sys.includes('计算中…') && sys.includes('failCount'), '前端计算中�
 ok(/render\(null\);\n\/\/ 首开竞态/.test(sys) && sys.trimEnd().endsWith('start();'), '首开自启动采样不等事件');
 
 // 4 互动关长按脑袋开设置；互动开走按压；安卓不变
-ok(headHoldAction({ desktop: true, interactEnabled: false, pressEnabled: true }) === 'open-panel', '互动总开关关长按脑袋开设置');
-ok(headHoldAction({ desktop: true, interactEnabled: true, pressEnabled: false }) === 'open-panel', '按压关长按脑袋开设置');
+ok(headHoldAction({ desktop: true, interactEnabled: false, pressEnabled: true }) === 'ring', '互动总开关关长按脑袋出圆环（stash10 纠正）');
+ok(headHoldAction({ desktop: true, interactEnabled: true, pressEnabled: false }) === 'ring', '按压关长按脑袋出圆环（stash10 纠正）');
 ok(headHoldAction({ desktop: true, interactEnabled: true, pressEnabled: true }) === 'press', '互动开长按脑袋按压不冲突');
 ok(headHoldAction({ desktop: false, interactEnabled: false, pressEnabled: false }) === null, '安卓长按不变');
-ok(main.includes("headHoldAction({") && main.includes("_headHold === 'open-panel'"), 'pet 主循环接入');
+ok(main.includes("headHoldAction({") && main.includes("_headHold === 'ring'"), 'pet 主循环接入圆环');
 
 // 安卓镜像一致
 for (const f of ['js/shared/stash_logic.js', 'js/shared/hover_info.js', 'js/sysinfo.js', 'js/pet/main.js']) {

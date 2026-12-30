@@ -7,7 +7,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::zorder_logic::{
-    classify_above, is_z_exempt_class, is_z_yield_overlay_class, summarize_above, z_decision,
+    classify_above, is_z_exempt_class, is_z_yield_class, is_z_yield_overlay_class, summarize_above, z_decision,
     AboveKind, ZAction, ZState,
 };
 
@@ -120,6 +120,8 @@ extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
     fn PostThreadMessageW(id_thread: u32, msg: u32, wp: usize, lp: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
+    fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn IsHungAppWindow(hwnd: isize) -> i32;
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
@@ -718,6 +720,8 @@ static TASKBAR_RECHECK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PIN_TOPMOST: AtomicBool = AtomicBool::new(false);
 static PET_VISIBLE: AtomicBool = AtomicBool::new(false);
 static PET_DRAGGING: AtomicBool = AtomicBool::new(false);
+/// 暂存 OLE 拖出进行中（stash10）：期间守护抬升走保层路径，不让桌宠被目标窗压到底层
+static DRAG_OUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOCK_TARGETS: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, isize>>> =
     OnceLock::new();
@@ -1580,6 +1584,47 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
 /// 5. 其余情况保持在普通窗口之上：网页右键/点击激活浏览器等普通窗口
 ///    不得把桌宠压下去；只抬到普通层顶部或菜单/开始菜单/任务栏预览/
 ///    设置面板正下方，不进 TOPMOST 层，对全屏与系统浮层仍让位。
+/// 拖出期间保层：目标窗（微信/豆包）激活会把桌宠压下去，守护事件进来时抬回。
+/// 全屏同屏/让位浮层（开始菜单等）仍让位；pin/已 TOPMOST 走 TOPMOST 对，
+/// 否则只抬普通层顶部不进 TOPMOST（与关置顶口径一致）。
+fn raise_drag_out_layer(pet_hwnd: isize) {
+    if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
+        return;
+    }
+    if is_pet_monitor_fullscreen(pet_hwnd) {
+        return;
+    }
+    if let Some(pet_r) = visual_rect(pet_hwnd) {
+        let (_obscurer, _ceiling, yield_above, _top_obs) = scan_above_pet(pet_hwnd, &pet_r);
+        if yield_above {
+            return;
+        }
+    }
+    let has_topmost = (unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
+    if PIN_TOPMOST.load(Ordering::Relaxed) || has_topmost {
+        raise_topmost_pair_ex(pet_hwnd, 0, false);
+    } else {
+        raise_normal_layer(pet_hwnd, HWND_TOP, false);
+    }
+}
+
+/// 暂存拖出开始/结束（stash10）：开始即保层抬一次；结束重申正常层级
+/// （pin 强制 TOPMOST，否则走守护决策恢复吸附/任务栏口径）。
+pub fn set_drag_out_active(on: bool) {
+    DRAG_OUT_ACTIVE.store(on, Ordering::SeqCst);
+    let pin = PIN_TOPMOST.load(Ordering::Relaxed);
+    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
+    for pet in live_pet_hwnds() {
+        if on {
+            raise_drag_out_layer(pet);
+        } else if pin {
+            force_pin_topmost(pet);
+        } else {
+            ensure_above_taskbar_ex(pet, guard, true);
+        }
+    }
+}
+
 pub fn ensure_above_taskbar(pet_hwnd: isize, _panel_hwnd: Option<isize>, guard: bool) {
     ensure_above_taskbar_ex(pet_hwnd, guard, false);
 }
@@ -1593,10 +1638,11 @@ pub fn ensure_above_taskbar(pet_hwnd: isize, _panel_hwnd: Option<isize>, guard: 
 /// 任务栏保护抢 TOPMOST 仍可能盖住它们（P1-2），须单独报给决策表让位；
 /// 只认与桌宠重叠的让位浮层类（排除任务栏本体）或 owned popup，
 /// 豁免类（提示/输入法等）与桌宠自身/特效覆盖层不算。
-fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool) {
+fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool, bool) {
     let mut hwnds: Vec<isize> = Vec::new();
     let mut kinds: Vec<AboveKind> = Vec::new();
     let mut yield_above = false;
+    let mut topmost_obscurer = false;
     let mut cur = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
     let mut steps = 0;
     while cur != 0 && steps < 256 {
@@ -1628,6 +1674,21 @@ fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool) {
                     .map(|cr| rects_intersect(pet_r, &cr))
                     .unwrap_or(false);
             }
+            // TOPMOST 层普通窗口压住桌宠（任务管理器「始终置顶」等）：
+            // classify 把它归 Ignore（普通层抬升跨不过），须单独上报，
+            // 桌宠已在 TOPMOST 层时层内重抬（stash11）
+            if topmost
+                && !topmost_obscurer
+                && !overlay
+                && !ours(cur)
+                && !is_z_yield_class(&cls)
+                && !is_z_exempt_class(&cls)
+                && !popup_owned
+            {
+                topmost_obscurer = visual_rect(cur)
+                    .map(|cr| rects_intersect(pet_r, &cr))
+                    .unwrap_or(false);
+            }
             hwnds.push(cur);
             kinds.push(kind);
         }
@@ -1639,6 +1700,7 @@ fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool) {
         obscurer,
         ceiling_idx.map(|i| hwnds[i]).unwrap_or(0),
         yield_above,
+        topmost_obscurer,
     )
 }
 
@@ -1683,6 +1745,15 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
         return;
     }
     if PET_DRAGGING.load(Ordering::Relaxed) {
+        if lbutton_down() || rbutton_down() {
+            return;
+        }
+        // 拖拽结束事件丢失的残留标志：鼠标已松开则清除，
+        // 否则 Z 序守护永久早返回、桌宠被压住再也抬不回来（stash11）
+        PET_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    if DRAG_OUT_ACTIVE.load(Ordering::Relaxed) {
+        raise_drag_out_layer(pet_hwnd);
         return;
     }
     let ex_style = unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) };
@@ -1706,7 +1777,8 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
         return;
     };
     let (intersects, behind_taskbar) = intersects_visible_taskbar(pet_hwnd, &pet_r);
-    let (obscurer_above, ceiling_hwnd, yield_above) = scan_above_pet(pet_hwnd, &pet_r);
+    let (obscurer_above, ceiling_hwnd, yield_above, topmost_obscurer_above) =
+        scan_above_pet(pet_hwnd, &pet_r);
 
     let state = ZState {
         dragging: false, // 上面已提前返回
@@ -1719,6 +1791,7 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
         has_topmost,
         obscurer_above,
         ceiling_above: ceiling_hwnd != 0,
+        topmost_obscurer_above,
     };
     match z_decision(&state) {
         ZAction::None => {}
@@ -1759,7 +1832,7 @@ fn schedule_taskbar_recheck() {
             }
             let pin = PIN_TOPMOST.load(Ordering::Relaxed);
             let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
-            if !pin && !guard {
+            if !pin && !guard && !DRAG_OUT_ACTIVE.load(Ordering::Relaxed) {
                 break;
             }
             for pet in live_pet_hwnds() {
@@ -1944,6 +2017,10 @@ unsafe extern "system" fn z_event_proc(
         }
     }
     if taskbar_fg && (pin || guard) {
+        schedule_taskbar_recheck();
+    } else if event == EVENT_SYSTEM_FOREGROUND && (pin || guard) {
+        // 普通窗口激活后 DWM 可能延迟重排 Z 序，事件当下抬升会被随后的
+        // 重排压回去；16/40/70ms 复检补抬（stash11 任务管理器路径）
         schedule_taskbar_recheck();
     }
 }
@@ -2166,6 +2243,148 @@ pub fn restore_foreground(prev: isize) {
     unsafe {
         SetForegroundWindow(prev);
     }
+}
+
+/// 把目标窗口恢复为前台并验证（暂存点击直达粘贴 stash11）。
+/// AttachThreadInput 绕过前台锁；目标已关/隐藏/最小化恢复失败返回 false，
+/// 调用方只复制不粘贴。验证 GetForegroundWindow 确实切过去才算成功，
+/// 避免 Ctrl+V 打进错误窗口。
+pub fn focus_window(hwnd: isize) -> bool {
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 || ours(hwnd) {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let mut attached_fg = false;
+        let mut attached_cur = false;
+        if fg_tid != 0 && fg_tid != target_tid && IsHungAppWindow(fg) == 0 {
+            attached_fg = AttachThreadInput(fg_tid, target_tid, 1) != 0;
+        }
+        if cur_tid != target_tid {
+            attached_cur = AttachThreadInput(cur_tid, target_tid, 1) != 0;
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached_cur {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(fg_tid, target_tid, 0);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KeybdInput {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Input {
+    input_type: u32,
+    ki: KeybdInput,
+    // INPUT 联合体按 MOUSEINPUT 对齐补足（40 字节 x64）
+    _pad: [u8; 8],
+}
+
+/// 模拟 Ctrl+V（stash11 点击直达粘贴）。SendInput 返回实际注入数，
+/// 必须 4 个事件全注入才算成功；失败调用方提示只复制。
+pub fn send_ctrl_v() -> bool {
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_V: u16 = 0x56;
+    let mk = |vk: u16, up: bool| Input {
+        input_type: INPUT_KEYBOARD,
+        ki: KeybdInput {
+            w_vk: vk,
+            w_scan: 0,
+            dw_flags: if up { KEYEVENTF_KEYUP } else { 0 },
+            time: 0,
+            dw_extra_info: 0,
+        },
+        _pad: [0; 8],
+    };
+    let inputs = [
+        mk(VK_CONTROL, false),
+        mk(VK_V, false),
+        mk(VK_V, true),
+        mk(VK_CONTROL, true),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<Input>() as i32,
+        )
+    };
+    sent == inputs.len() as u32
+}
+
+/// Z 序诊断快照（开发者模式日志用，stash11）：一行可判读状态，
+/// kaiwen 再遇不置顶时发 dazhuang.log 尾部即可定位哪条路径。
+pub fn z_diag() -> String {
+    let pets = live_pet_hwnds();
+    let mut parts = vec![format!(
+        "pin={} guard={} dragging={} drag_out={} visible={}",
+        PIN_TOPMOST.load(Ordering::Relaxed) as u8,
+        TASKBAR_GUARD.load(Ordering::Relaxed) as u8,
+        PET_DRAGGING.load(Ordering::Relaxed) as u8,
+        DRAG_OUT_ACTIVE.load(Ordering::Relaxed) as u8,
+        PET_VISIBLE.load(Ordering::Relaxed) as u8,
+    )];
+    for pet in pets {
+        let top = (unsafe { GetWindowLongW(pet, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
+        let mut above: Vec<String> = Vec::new();
+        if let Some(pr) = visual_rect(pet) {
+            let mut cur = unsafe { GetWindow(pet, GW_HWNDPREV) };
+            let mut steps = 0;
+            while cur != 0 && steps < 64 && above.len() < 6 {
+                if unsafe { IsWindowVisible(cur) } != 0 && !is_cloaked(cur) {
+                    if let Some(cr) = visual_rect(cur) {
+                        if rects_intersect(&pr, &cr) {
+                            let ct = (unsafe { GetWindowLongW(cur, GWL_EXSTYLE) }
+                                & WS_EX_TOPMOST)
+                                != 0;
+                            above.push(format!(
+                                "{}{}{}",
+                                class_of(cur),
+                                if ct { "[top]" } else { "" },
+                                if ours(cur) { "[ours]" } else { "" }
+                            ));
+                        }
+                    }
+                }
+                cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+                steps += 1;
+            }
+        }
+        parts.push(format!("pet topmost={} above=[{}]", top as u8, above.join(",")));
+    }
+    parts.join(" ")
 }
 
 pub fn start_keyboard_hook(app: AppHandle) {
@@ -2435,7 +2654,7 @@ pub fn start_clipboard_listener(app: AppHandle) {
                                                 let _ = app.emit_to(
                                                     label,
                                                     "stash-changed",
-                                                    serde_json::json!({ "kind": "text" }),
+                                                    serde_json::json!({ "kind": "text", "source": "clipboard" }),
                                                 );
                                             }
                                         }
@@ -2469,7 +2688,7 @@ pub fn start_clipboard_listener(app: AppHandle) {
                                             let _ = app.emit_to(
                                                 label,
                                                 "stash-changed",
-                                                serde_json::json!({ "kind": "image" }),
+                                                serde_json::json!({ "kind": "image", "source": "clipboard" }),
                                             );
                                         }
                                     }

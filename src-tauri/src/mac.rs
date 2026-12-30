@@ -229,6 +229,10 @@ pub fn local_timestamp() -> Option<String> {
 }
 
 /// 暂存拖出（stash9）：mac 暂未实现原生文件拖放，干净报错不崩。
+pub fn set_drag_out_active(_on: bool) {}
+pub fn focus_window(_hwnd: isize) -> bool { false }
+pub fn send_ctrl_v() -> bool { false }
+pub fn z_diag() -> String { String::new() }
 pub fn drag_out_files(_paths: &[std::path::PathBuf]) -> Result<bool, String> {
     Err("macOS 暂不支持拖出，可点条目复制后粘贴".into())
 }

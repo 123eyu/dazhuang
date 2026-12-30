@@ -343,6 +343,10 @@ export const bridge = {
     try { return await TAURI.core.invoke('stash_list'); } catch (e) { return { items: [], dir: '' }; }
   },
 
+  async stashCopyPaste(id) {
+    if (!TAURI) return 'copied';
+    try { return await TAURI.core.invoke('stash_copy_paste', { id }); } catch (e) { return 'error'; }
+  },
   async stashCopy(id) {
     if (!hasTauri) return false;
     try { await TAURI.core.invoke('stash_copy', { id }); return true; } catch (e) { return false; }
