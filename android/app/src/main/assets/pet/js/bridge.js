@@ -344,6 +344,10 @@ export const bridge = {
     try { return await TAURI.core.invoke('stash_list'); } catch (e) { return { items: [], dir: '' }; }
   },
 
+  async stashImageData(id) {
+    if (!hasTauri) return '';
+    return await TAURI.core.invoke('stash_image_data', { id });
+  },
   async stashCopyPaste(id) {
     if (!TAURI) return 'copied';
     try { return await TAURI.core.invoke('stash_copy_paste', { id }); } catch (e) { return 'error'; }
@@ -357,6 +361,8 @@ export const bridge = {
   async vaultStatus() { if (!hasTauri) return { exists: false, unlocked: false }; try { return await TAURI.core.invoke('vault_status'); } catch (e) { return { exists: false, unlocked: false }; } },
   async vaultSetup(password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_setup', { password }); return ''; } catch (e) { return String(e); } },
   async vaultUnlock(password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_unlock', { password }); return ''; } catch (e) { return String(e); } },
+  // 自动锁定分钟：0=免密进入（锁定态开启须带主密码验证）；>0 清免密凭据恢复输密码
+  async vaultSetLockMins(mins, password) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_set_lock_mins', { mins, password: password || null }); return ''; } catch (e) { return String(e); } },
   async vaultLock() { if (!hasTauri) return; try { await TAURI.core.invoke('vault_lock'); } catch (e) {} },
   async vaultList() { if (!hasTauri) return null; try { return await TAURI.core.invoke('vault_list'); } catch (e) { return null; } },
   async vaultSaveEntry(entry) { if (!hasTauri) return '仅桌面可用'; try { await TAURI.core.invoke('vault_save_entry', { entry }); return ''; } catch (e) { return String(e); } },

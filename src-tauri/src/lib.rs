@@ -3590,6 +3590,15 @@ fn stash_list(state: State<AppState>) -> serde_json::Value {
     stash::list_json(state.cfg_path())
 }
 
+/// 抽屉内放大预览原图（stash22）：只读，不关抽屉、不复制。
+#[tauri::command]
+async fn stash_image_data(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let cfg = state.cfg_path().clone();
+    tauri::async_runtime::spawn_blocking(move || stash::image_data_url(&cfg, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn stash_copy(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let cfg = state.cfg_path().clone();
@@ -3769,21 +3778,70 @@ fn vault_cfg_num(cfg: &PathBuf, key: &str, dflt: f64) -> f64 {
         .unwrap_or(dflt)
 }
 
-/// 检查自动锁；返回是否已解锁。超时清密钥与条目。
-fn vault_check_lock(cfg: &PathBuf) -> bool {
-    let mins = vault_cfg_num(cfg, "vault_lock_mins", 5.0);
-    let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.key.is_none() { return false; }
-    if mins > 0.0 && vault::now_ms() - st.last_active_ms > (mins * 60_000.0) as i64 {
-        st.key = None;
-        st.entries.clear();
+/// 自动锁定分钟：0 = 免密进入（stash20，本机凭据自动解锁，进密码区/重启
+/// 都不输主密码）；>0 = 无操作超时自动锁。
+fn vault_lock_mins(cfg: &PathBuf) -> f64 {
+    vault_cfg_num(cfg, "vault_lock_mins", 5.0)
+}
+
+/// 免密自动解锁：仅自动锁定为 0 时用本机凭据（DPAPI/降级包裹的派生密钥）
+/// 解 vault.dat。凭据缺失/盐不符（改密、导入、换文件）/解不开一律清除
+/// 失效凭据并回落输主密码，不计错误次数、不绕过锁定守卫。
+fn vault_try_auto_unlock(cfg: &PathBuf) -> bool {
+    if vault_lock_mins(cfg) != 0.0 { return false; }
+    let Some((key, salt)) = vault::load_auto_key(cfg) else { return false; };
+    if vault::file_salt(cfg).as_deref() != Some(salt.as_slice()) {
+        vault::clear_auto_key(cfg);
         return false;
     }
-    true
+    let Ok(text) = std::fs::read_to_string(vault::vault_path(cfg)) else { return false; };
+    match vault::decrypt_with_key(&key, &text) {
+        Ok((_salt, entries)) => {
+            let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+            st.key = Some(key); st.entries = entries; st.fails = 0;
+            st.last_active_ms = vault::now_ms();
+            true
+        }
+        Err(_) => {
+            vault::clear_auto_key(cfg);
+            false
+        }
+    }
+}
+
+/// 检查自动锁；返回是否已解锁。超时清密钥与条目。
+/// 0 = 免密：未解锁时先凭本机凭据自动解锁（手动锁定后下次进仍免密打开，
+/// 与「不需要输入密码」自洽；要恢复输密码把自动锁定改回 >0）。
+/// >0 时若残留免密凭据（手改 ini 等）直接清除，杜绝绕过。
+fn vault_check_lock(cfg: &PathBuf) -> bool {
+    let mins = vault_lock_mins(cfg);
+    if mins > 0.0 && vault::auto_key_exists(cfg) {
+        vault::clear_auto_key(cfg);
+    }
+    {
+        let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.key.is_some() {
+            if mins > 0.0 && vault::now_ms() - st.last_active_ms > (mins * 60_000.0) as i64 {
+                st.key = None;
+                st.entries.clear();
+                return false;
+            }
+            return true;
+        }
+    }
+    mins == 0.0 && vault_try_auto_unlock(cfg)
 }
 
 fn vault_touch() {
     if let Ok(mut st) = vault::state().lock() { st.last_active_ms = vault::now_ms(); }
+}
+
+/// 已证明主密码（解锁/创建/改密/导入成功）后，若自动锁定为 0 则同步
+/// 保存免密凭据——含旧版已设 0 的用户首次解锁后自愈为真免密。
+fn vault_sync_auto_key(cfg: &PathBuf, key: &[u8; 32], salt: &[u8]) {
+    if vault_lock_mins(cfg) == 0.0 {
+        let _ = vault::save_auto_key(cfg, key, salt);
+    }
 }
 
 #[tauri::command]
@@ -3791,7 +3849,12 @@ fn vault_status(state: State<AppState>) -> serde_json::Value {
     let cfg = state.cfg_path().clone();
     let exists = vault::vault_path(&cfg).exists();
     let unlocked = exists && vault_check_lock(&cfg);
-    serde_json::json!({ "exists": exists, "unlocked": unlocked })
+    let mins = vault_lock_mins(&cfg);
+    serde_json::json!({
+        "exists": exists, "unlocked": unlocked,
+        "lock_mins": mins,
+        "passwordless": mins == 0.0 && vault::auto_key_exists(&cfg),
+    })
 }
 
 #[tauri::command]
@@ -3803,6 +3866,7 @@ async fn vault_setup(state: State<'_, AppState>, password: String) -> Result<(),
         let salt = vault::random_bytes(16);
         let key = vault::derive_key(&password, &salt, vault::ITERS);
         vault::save(&cfg, &key, &salt, &[])?;
+        vault_sync_auto_key(&cfg, &key, &salt);
         let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
         st.key = Some(key); st.entries = Vec::new(); st.fails = 0;
         st.last_active_ms = vault::now_ms();
@@ -3810,43 +3874,96 @@ async fn vault_setup(state: State<'_, AppState>, password: String) -> Result<(),
     }).await.map_err(|e| e.to_string())?
 }
 
+/// 验主密码（解锁与「锁定态设 0 开免密」共用）：限次/锁定时长与原解锁一致，
+/// 成功返回派生密钥/盐/条目并置已解锁。设 0 不能绕过这一步。
+fn vault_verify_password(cfg: &PathBuf, password: &str) -> Result<([u8; 32], Vec<u8>), String> {
+    {
+        let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+        if vault::now_ms() < st.lockout_until_ms {
+            let secs = (st.lockout_until_ms - vault::now_ms() + 999) / 1000;
+            return Err(format!("错误次数过多，请 {secs} 秒后再试"));
+        }
+    }
+    let text = std::fs::read_to_string(vault::vault_path(cfg))
+        .map_err(|_| "还没有密码本，请先设置主密码".to_string())?;
+    match vault::decrypt_file(password, &text) {
+        Ok((key, salt, entries)) => {
+            let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+            st.key = Some(key); st.entries = entries; st.fails = 0;
+            st.last_active_ms = vault::now_ms();
+            Ok((key, salt))
+        }
+        Err(e) => {
+            let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
+            st.fails += 1;
+            if st.fails >= 5 {
+                // 限次：5 次错锁 30 秒，之后每次翻倍上限 10 分钟
+                let backoff = (30_000i64 << (st.fails - 5).min(4)).min(600_000);
+                st.lockout_until_ms = vault::now_ms() + backoff;
+                return Err(format!("主密码不对（已错 {} 次，锁定 {} 秒）", st.fails, backoff / 1000));
+            }
+            Err(format!("{e}（已错 {} 次，5 次后暂时锁定）", st.fails))
+        }
+    }
+}
+
 #[tauri::command]
 async fn vault_unlock(state: State<'_, AppState>, password: String) -> Result<(), String> {
     let cfg = state.cfg_path().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        {
+        let (key, salt) = vault_verify_password(&cfg, &password)?;
+        vault_sync_auto_key(&cfg, &key, &salt);
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// 设置自动锁定分钟。0 = 免密进入：已解锁直接存本机凭据；锁定态必须先
+/// 输一次主密码验证（限次同解锁）才存凭据，不能绕过。还没有密码本时只
+/// 写配置，创建密码本后自动生效。改回 >0：先清免密凭据再写配置，恢复
+/// 输主密码并按分钟自动锁（当前已解锁的从现在起算超时）。
+#[tauri::command]
+async fn vault_set_lock_mins(state: State<'_, AppState>, mins: f64, password: Option<String>) -> Result<(), String> {
+    if !mins.is_finite() || mins < 0.0 { return Err("自动锁定分钟不能为负数".into()); }
+    let cfg = state.cfg_path().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let write_mins = |cfg: &PathBuf| -> Result<(), String> {
+            let text = config::read(cfg);
+            let val = if mins == mins.trunc() { format!("{}", mins as i64) } else { format!("{mins}") };
+            config::write(cfg, &config::ini_set(&text, "pet", "vault_lock_mins", &val))
+        };
+        if mins > 0.0 {
+            vault::clear_auto_key(&cfg);
+            write_mins(&cfg)?;
+            vault_touch();
+            return Ok(());
+        }
+        // mins == 0 免密进入
+        if !vault::vault_path(&cfg).exists() {
+            return write_mins(&cfg);
+        }
+        let (key, salt) = if vault_check_lock(&cfg) {
             let st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
-            if vault::now_ms() < st.lockout_until_ms {
-                let secs = (st.lockout_until_ms - vault::now_ms() + 999) / 1000;
-                return Err(format!("错误次数过多，请 {secs} 秒后再试"));
-            }
-        }
-        let text = std::fs::read_to_string(vault::vault_path(&cfg))
-            .map_err(|_| "还没有密码本，请先设置主密码".to_string())?;
-        match vault::decrypt_file(&password, &text) {
-            Ok((key, _salt, entries)) => {
-                let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
-                st.key = Some(key); st.entries = entries; st.fails = 0;
-                st.last_active_ms = vault::now_ms();
-                Ok(())
-            }
-            Err(e) => {
-                let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
-                st.fails += 1;
-                if st.fails >= 5 {
-                    // 限次：5 次错锁 30 秒，之后每次翻倍上限 10 分钟
-                    let backoff = (30_000i64 << (st.fails - 5).min(4)).min(600_000);
-                    st.lockout_until_ms = vault::now_ms() + backoff;
-                    return Err(format!("主密码不对（已错 {} 次，锁定 {} 秒）", st.fails, backoff / 1000));
-                }
-                Err(format!("{e}（已错 {} 次，5 次后暂时锁定）", st.fails))
-            }
-        }
+            let key = st.key.ok_or("密码本已锁定")?;
+            let salt = vault::file_salt(&cfg).ok_or("密码本文件不存在")?;
+            (key, salt)
+        } else {
+            let pw = password.filter(|p| !p.is_empty())
+                .ok_or("密码本已锁定：开启免密进入需先输一次主密码验证")?;
+            vault_verify_password(&cfg, &pw)?
+        };
+        // 先写配置 0 再存凭据：并发的 vault_check_lock 读到旧 >0 时会清
+        // 残留凭据，反序会把刚存的凭据误删
+        write_mins(&cfg)?;
+        vault::save_auto_key(&cfg, &key, &salt)?;
+        vault_touch();
+        Ok(())
     }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn vault_lock() {
+    // 手动锁定只清内存密钥/条目；自动锁定为 0（免密）时下次进密码区仍
+    // 凭本机凭据自动打开（界面明示），改回 >0 才恢复输主密码
     if let Ok(mut st) = vault::state().lock() {
         st.key = None;
         st.entries.clear();
@@ -3960,6 +4077,7 @@ async fn vault_change_password(state: State<'_, AppState>, old_password: String,
         let salt = vault::random_bytes(16);
         let key = vault::derive_key(&new_password, &salt, vault::ITERS);
         vault::save(&cfg, &key, &salt, &entries)?;
+        vault_sync_auto_key(&cfg, &key, &salt);
         let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
         st.key = Some(key); st.entries = entries; st.fails = 0;
         st.last_active_ms = vault::now_ms();
@@ -4000,13 +4118,14 @@ async fn vault_import(app: AppHandle, state: State<'_, AppState>, password: Stri
     let path = fp.into_path().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let (key, _salt, entries) = vault::decrypt_file(&password, &text)
+        let (key, salt, entries) = vault::decrypt_file(&password, &text)
             .map_err(|_| "备份的主密码不对，未导入".to_string())?;
         let dest = vault::vault_path(&cfg);
         if dest.exists() {
             let _ = std::fs::copy(&dest, dest.with_extension("dat.bak"));
         }
         std::fs::write(&dest, &text).map_err(|e| e.to_string())?;
+        vault_sync_auto_key(&cfg, &key, &salt);
         let mut st = vault::state().lock().unwrap_or_else(|e| e.into_inner());
         st.key = Some(key); st.entries = entries; st.fails = 0;
         st.last_active_ms = vault::now_ms();
@@ -5452,11 +5571,13 @@ pub fn run() {
             register_shot_hotkey,
             register_stash_hotkey,
             stash_list,
+            stash_image_data,
             stash_copy,
             stash_copy_paste,
             vault_status,
             vault_setup,
             vault_unlock,
+            vault_set_lock_mins,
             vault_lock,
             vault_list,
             vault_save_entry,

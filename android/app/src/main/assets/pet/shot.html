@@ -32,13 +32,14 @@
     </div>
   </div>
   <div class="spacer"></div>
-  <button id="undo" title="撤销 (Ctrl+Z)">撤销</button>
+  <button id="undo" title="撤销 (Ctrl+Z)；重做 Ctrl+Y">撤销</button>
+  <button id="delShape" title="删除选中的标注 (Delete)" disabled>删除</button>
   <button id="copy" title="复制到剪贴板 (Ctrl+C)">复制</button>
   <button id="pin" title="钉在屏幕上置顶，可拖动/滚轮缩放，双击或右键关闭 (Ctrl+P)">📌 图钉</button>
   <button id="save" class="primary" title="选择保存位置并导出 PNG (Ctrl+S)">保存</button>
   <button id="cancel" title="取消 (Esc)">取消</button>
 </div>
-<div id="tip">拖动框选区域，边框/角点随时可调大小；橡皮擦可逐个删除标记。Esc 取消 · Ctrl+S 保存 · Ctrl+P 钉图 · Ctrl+Z 撤销</div>
+<div id="tip">拖动框选区域，边框/角点随时可调大小；已添加的标注不用切工具，直接点住拖动移动、拖角改大小，Delete 删除选中；橡皮擦可逐个删除标记。Esc 取消 · Ctrl+S 保存 · Ctrl+P 钉图 · Ctrl+Z 撤销</div>
 <div id="toast"></div>
 <script type="module" src="js/shot.js"></script>
 </body>

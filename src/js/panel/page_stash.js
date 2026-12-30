@@ -100,7 +100,7 @@ export function renderStash() {
         <div class="section-title">密码本（独立加密区）</div>
         <div id="vault-box"><div style="padding:14px;text-align:center;color:rgb(var(--ink-2));font-size:13px">加载中…</div></div>
         <div class="row"><div class="grow"><div class="label">自动锁定（分钟）</div>
-          <div class="desc">解锁后无操作超时自动锁；0 = 不自动锁，上限自设不钳制</div></div>
+          <div class="desc">填 0 = 免密进入：本机自动解锁，进密码区和重启程序后都不用输主密码；填大于 0 = 解锁后无操作这么多分钟自动锁，上限自设不钳制。免密凭据只保存在这台电脑（Windows 用系统 DPAPI 绑定当前登录账户加密），但别人拿到这台电脑的登录账户仍可能打开密码本，请只在自己的电脑上开启</div></div>
           <input class="input num-inline" type="number" id="vault-lock-mins" min="0" step="1" value="${Number.isFinite(Number(p.vault_lock_mins)) && Number(p.vault_lock_mins) >= 0 ? Number(p.vault_lock_mins) : 5}" aria-label="密码本自动锁定分钟"></div>
         <div class="row"><div class="grow"><div class="label">复制后清剪贴板（秒）</div>
           <div class="desc">复制账号/密码后到时自动清空剪贴板（仅当内容未被新复制覆盖）；0 = 不清。密码复制不会回流暂存箱</div></div>
@@ -134,7 +134,12 @@ export function renderStash() {
           打开抽屉：快捷键、中键点大壮、右键（在设置页把右键动作改成「打开暂存抽屉」）、
           圆环「暂存」扇区（需开启）、托盘菜单「暂存箱」。<br>
           点条目复制回剪贴板；文字条目可直接加提醒；置顶条目不被上限淘汰。
-          复制后点大壮照常戳头拖拽，不会被暂存提示吃掉。
+          复制后点大壮照常戳头拖拽，不会被暂存提示吃掉。<br>
+          密码本：条目单独加密存 vault.dat，复制账号/密码后自动清剪贴板、不回流暂存箱，忘主密码无法找回。
+          自动锁定填大于 0 是无操作超时自动锁；填 0 是免密进入——本机保存的凭据自动解锁，
+          进密码区和重启后都不用输主密码（锁定状态下开启要先输一次主密码验证），
+          免密时点「锁定」只是暂时关上、下次进仍自动打开，把自动锁定改回大于 0 才恢复输主密码。
+          免密只适合自己的电脑：别人拿到这台电脑的登录账户仍可能打开密码本。
         </div>
       </div>`;
     },
@@ -438,10 +443,9 @@ async function bindVault(scope) {
       scheduleSave();
     });
   };
-  bindNum('#vault-lock-mins', 'vault_lock_mins', 5);
   bindNum('#vault-clip-secs', 'vault_clip_secs', 20);
 
-  const pwDialog = (title, fields, okText, onOk) => {
+  const pwDialog = (title, fields, okText, onOk, onCancel) => {
     openModalDialog({
       title,
       bodyHtml: fields.map(f => `<label style="display:block;margin-bottom:10px;font-size:13px">${f.label}
@@ -450,12 +454,16 @@ async function bindVault(scope) {
       footHtml: '<button type="button" class="btn ghost" id="vd-cancel">取消</button>'
         + `<button type="button" class="btn primary" id="vd-ok">${okText}</button>`,
       onMount(dlg) {
+        // modal 自带 close 监听会先清 returnValue，成败用闭包标志判断
+        let succeeded = false;
+        if (onCancel) dlg.addEventListener('close', () => { if (!succeeded) onCancel(); });
         dlg.querySelector('#vd-cancel').addEventListener('click', () => dlg.close('cancel'));
         dlg.querySelector('#vd-ok').addEventListener('click', async () => {
           const vals = {};
           fields.forEach(f => { vals[f.id] = dlg.querySelector('#vd-' + f.id).value; });
           const err = await onOk(vals);
           if (err) { dlg.querySelector('#vd-err').textContent = err; return; }
+          succeeded = true;
           dlg.close('ok');
           renderVault();
         });
@@ -483,7 +491,9 @@ async function bindVault(scope) {
     }
     if (!st.unlocked) {
       box.innerHTML = `<div class="row"><div class="grow"><div class="label">密码本已锁定</div>
-        <div class="desc">输入主密码解锁。错误 5 次后暂时锁定。</div></div>
+        <div class="desc">${Number(st.lock_mins) === 0
+          ? '自动锁定为 0（免密进入），但本机还没有免密凭据：输一次主密码解锁后，以后进密码区和重启都不用再输。错误 5 次后暂时锁定。'
+          : '输入主密码解锁。错误 5 次后暂时锁定。'}</div></div>
         <input class="input" id="vault-pw" type="password" placeholder="主密码" style="width:150px" aria-label="主密码">
         <button class="btn primary" id="vault-unlock">解锁</button>
         <button class="btn ghost" id="vault-import">导入备份</button></div>
@@ -505,8 +515,10 @@ async function bindVault(scope) {
     if (!data) { renderVault(); return; }
     const items = data.items || [];
     box.innerHTML = `
-      <div class="row"><div class="grow"><div class="label">已解锁 · ${items.length} 条</div>
-        <div class="desc">密码掩码显示；点复制进剪贴板后自动清，不回流暂存箱</div></div>
+      <div class="row"><div class="grow"><div class="label">已解锁 · ${items.length} 条${st.passwordless ? ' · 免密进入已开启' : ''}</div>
+        <div class="desc">${st.passwordless
+          ? '免密进入已开启：进密码区和重启都不用输主密码；点「锁定」只是暂时关上，下次进仍自动打开，把自动锁定改回大于 0 才恢复输主密码。密码掩码显示；点复制进剪贴板后自动清，不回流暂存箱'
+          : '密码掩码显示；点复制进剪贴板后自动清，不回流暂存箱'}</div></div>
         <button class="btn primary" id="vault-add">＋ 添加</button>
         <button class="btn ghost" id="vault-export">导出备份</button>
         <button class="btn ghost" id="vault-chpw">改主密码</button>
@@ -574,5 +586,55 @@ async function bindVault(scope) {
       });
     });
   }
+
+  // 自动锁定分钟（stash20）：0=免密进入，>0=超时自动锁。
+  // 设 0 已解锁直接存本机凭据、锁定态先输一次主密码验证、还没密码本
+  // 创建后生效；改回 >0 清凭据恢复输密码。失败/取消回滚输入框不改配置。
+  const lockMinsEl = scope.querySelector('#vault-lock-mins');
+  if (lockMinsEl) lockMinsEl.addEventListener('change', async () => {
+    const norm = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 5);
+    const prev = norm(PS.cfg.pet.vault_lock_mins);
+    const n = norm(lockMinsEl.value);
+    if (n === prev) { lockMinsEl.value = n; return; }
+    const commit = () => {
+      PS.cfg.pet.vault_lock_mins = n;
+      lockMinsEl.value = n;
+      scheduleSave();
+      renderVault();
+    };
+    const revert = () => { lockMinsEl.value = prev; };
+    if (n > 0) {
+      const err = await bridge.vaultSetLockMins(n);
+      if (err) { toast(err); revert(); return; }
+      commit();
+      if (prev === 0) toast('已关闭免密进入，恢复输主密码');
+      return;
+    }
+    const st = await bridge.vaultStatus();
+    if (!st.exists) {
+      const err = await bridge.vaultSetLockMins(0);
+      if (err) { toast(err); revert(); return; }
+      commit();
+      toast('已设为免密进入，创建密码本后生效');
+      return;
+    }
+    if (st.unlocked) {
+      const err = await bridge.vaultSetLockMins(0);
+      if (err) { toast(err); revert(); return; }
+      commit();
+      toast('免密进入已开启：进密码区和重启都不用输主密码');
+      return;
+    }
+    pwDialog('开启免密进入', [
+      { id: 'pw', label: '主密码（验证一次后本机自动解锁，以后不用再输）', type: 'password' },
+    ], '验证并开启免密', async v => {
+      const err = await bridge.vaultSetLockMins(0, v.pw);
+      if (err) return err;
+      commit();
+      toast('免密进入已开启：进密码区和重启都不用输主密码');
+      return '';
+    }, revert);
+  });
+
   renderVault();
 }

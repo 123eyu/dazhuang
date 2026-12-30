@@ -501,7 +501,7 @@ export const DEFAULTS = {
     dev_overlay: 0,
     // 悬停系统信息窗（默认开，静止悬停秒数可调，上限自设不钳制；仅 Windows）
     hover_info: 1, hover_info_secs: 3,
-    // 密码本：自动锁分钟（0=不自动锁）/ 复制后清剪贴板秒数（0=不清）
+    // 密码本：自动锁分钟（0=免密进入，本机凭据自动解锁；>0=超时自动锁）/ 复制后清剪贴板秒数（0=不清）
     vault_lock_mins: 5, vault_clip_secs: 20,
     // 网络代理设置（system: 跟随系统代理 / direct: 直连 / custom: 自定义代理）
     proxy_mode: 'system',

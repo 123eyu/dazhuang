@@ -435,6 +435,23 @@ pub fn get_item(cfg_path: &Path, id: &str) -> Option<StashItem> {
         .find(|it| it.id == id)
 }
 
+/// 抽屉内放大预览（stash22）：按 id 读原图 PNG 转 data URL。
+/// 只读单张、设上限防超大图把 IPC/内存撑爆；列表仍只带缩略图。
+pub fn image_data_url(cfg_path: &Path, id: &str) -> Result<String, String> {
+    const CAP: u64 = 32 * 1024 * 1024;
+    let it = get_item(cfg_path, id).ok_or_else(|| "条目不存在".to_string())?;
+    if it.kind != "image" || it.file.is_empty() {
+        return Err("不是图片条目".into());
+    }
+    let path = stash_dir(cfg_path).join(&it.file);
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > CAP {
+        return Err("图片太大，无法预览".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(format!("data:image/png;base64,{}", b64_encode(&bytes)))
+}
+
 /// 复制回剪贴板。自己复制回触发的监听靠哈希去重，不会重复入箱/弹提示。
 pub fn copy_item(cfg_path: &Path, id: &str) -> Result<(), String> {
     let it = get_item(cfg_path, id).ok_or_else(|| "条目不存在".to_string())?;

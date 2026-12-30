@@ -3480,39 +3480,121 @@ extern "system" {
 }
 #[link(name = "iphlpapi")]
 extern "system" {
-    fn GetIfTable(table: *mut u8, size: *mut u32, sort: i32) -> u32;
+    fn GetIfTable2(table: *mut *mut MibIfTable2) -> u32;
+    fn FreeMibTable(memory: *mut std::ffi::c_void);
 }
 
-static SYSINFO_PREV: std::sync::Mutex<Option<(u64, u64, u64, u64, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
+// MIB_IF_ROW2（netioapi.h）：64 位累计字节计数器。stash20 前用旧
+// GetIfTable/MIB_IFROW 且误把 dwOperStatus==1 当 connected——那套枚举里
+// 1=Unreachable、4=Connected、5=Operational（LAN 默认），真实网卡被全过滤、
+// 汇总恒 0，发送/接收永远显示 0。ROW2 的 OperStatus 是另一套
+// IF_OPER_STATUS（1=Up），且 flags 能区分硬件/虚拟/过滤接口。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibGuid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
+#[repr(C)]
+#[allow(dead_code)]
+struct MibIfRow2 {
+    interface_luid: u64,
+    interface_index: u32,
+    interface_guid: MibGuid,
+    alias: [u16; 257],       // IF_MAX_STRING_SIZE + 1
+    description: [u16; 257],
+    physical_address_length: u32,
+    physical_address: [u8; 32], // IF_MAX_PHYS_ADDRESS_LENGTH
+    permanent_physical_address: [u8; 32],
+    mtu: u32,
+    if_type: u32,
+    tunnel_type: i32,
+    media_type: i32,
+    physical_medium_type: i32,
+    access_type: i32,
+    direction_type: i32,
+    // InterfaceAndOperStatusFlags 位域（BOOLEAN 各 1 位，低位起）：
+    // bit0 HardwareInterface, bit1 FilterInterface, bit2 ConnectorPresent,
+    // bit3 NotAuthenticated, bit4 NotMediaConnected, bit5 Paused,
+    // bit6 LowPower, bit7 EndPointInterface
+    flags: u8,
+    oper_status: i32, // IF_OPER_STATUS: 1=Up, 2=Down, ...
+    admin_status: i32,
+    media_connect_state: i32,
+    network_guid: MibGuid,
+    connection_type: i32,
+    transmit_link_speed: u64,
+    receive_link_speed: u64,
+    in_octets: u64,
+    in_ucast_pkts: u64,
+    in_nucast_pkts: u64,
+    in_discards: u64,
+    in_errors: u64,
+    in_unknown_protos: u64,
+    in_ucast_octets: u64,
+    in_multicast_octets: u64,
+    in_broadcast_octets: u64,
+    out_octets: u64,
+    out_ucast_pkts: u64,
+    out_nucast_pkts: u64,
+    out_discards: u64,
+    out_errors: u64,
+    out_ucast_octets: u64,
+    out_multicast_octets: u64,
+    out_broadcast_octets: u64,
+    out_qlen: u64,
+}
+#[repr(C)]
+struct MibIfTable2 { num_entries: u32, table: [MibIfRow2; 1] }
+// 布局守卫：与 Windows SDK 的 sizeof/offsetof 对齐，字段增删错位时编译期即爆
+const _: () = assert!(std::mem::size_of::<MibIfRow2>() == 1352);
+const _: () = assert!(std::mem::offset_of!(MibIfRow2, if_type) == 1128);
+const _: () = assert!(std::mem::offset_of!(MibIfRow2, flags) == 1152);
+const _: () = assert!(std::mem::offset_of!(MibIfRow2, oper_status) == 1156);
+const _: () = assert!(std::mem::offset_of!(MibIfRow2, in_octets) == 1208);
+const _: () = assert!(std::mem::offset_of!(MibIfRow2, out_octets) == 1280);
+const _: () = assert!(std::mem::offset_of!(MibIfTable2, table) == 8);
+
+/// 网卡口径（与 hover_info.js isCountedInterface 同规则）：汇总所有活动
+/// 物理网卡——OperStatus=Up、非回环(type=24)、硬件接口且非过滤接口；
+/// 虚拟/隧道（Clash TUN、VPN、WSL、Hyper-V 虚拟交换机）不计，避免与
+/// 物理网卡重复计数。fallback 仅在无任何硬件网卡合格时放宽到活动非回环
+/// 非过滤接口，避免个别虚拟化环境再次恒 0。
+fn counted_interface(r: &MibIfRow2, fallback: bool) -> bool {
+    if r.oper_status != 1 || r.if_type == 24 { return false; }
+    let hardware = r.flags & 0b0000_0001 != 0;
+    let filter = r.flags & 0b0000_0010 != 0;
+    if filter { return false; }
+    hardware || fallback
+}
 
 fn net_octets() -> Option<(u64, u64)> {
-    // MIB_IFTABLE: dwNumEntries + MIB_IFROW[dwIndex, wszName[256]u16, dwType, dwMtu,
-    // dwSpeed, dwPhysAddrLen, bPhysAddr[8], dwAdminStatus, dwOperStatus, dwLastChange,
-    // dwInOctets, dwInUcastPkts, dwInNUcastPkts, dwInDiscards, dwInErrors, dwInUnknownProtos,
-    // dwOutOctets, ...]；只累加 operStatus=1(connected) 且 type!=24(loopback)
     unsafe {
-        let mut size: u32 = 0;
-        GetIfTable(std::ptr::null_mut(), &mut size, 0);
-        if size == 0 || size > 4 * 1024 * 1024 { return None; }
-        let mut buf = vec![0u8; size as usize];
-        if GetIfTable(buf.as_mut_ptr(), &mut size, 0) != 0 { return None; }
-        let n = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
-        const ROW: usize = 860; // sizeof(MIB_IFROW)
-        let (mut inn, mut out) = (0u64, 0u64);
-        for i in 0..n {
-            let off = 4 + i * ROW;
-            if off + ROW > buf.len() { break; }
-            let rd = |o: usize| u32::from_ne_bytes(buf[off + o..off + o + 4].try_into().unwrap()) as u64;
-            let if_type = rd(516);
-            let oper = rd(544);
-            if oper != 1 || if_type == 24 { continue; }
-            inn += rd(552);   // dwInOctets
-            out += rd(576);   // dwOutOctets
+        let mut table: *mut MibIfTable2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() { return None; }
+        let n = (*table).num_entries as usize;
+        let (mut inn, mut out, mut counted) = (0u64, 0u64, 0usize);
+        if n <= 4096 {
+            let rows = std::slice::from_raw_parts((*table).table.as_ptr(), n);
+            for fallback in [false, true] {
+                for r in rows {
+                    if counted_interface(r, fallback) {
+                        inn = inn.saturating_add(r.in_octets);
+                        out = out.saturating_add(r.out_octets);
+                        counted += 1;
+                    }
+                }
+                if counted > 0 { break; }
+            }
         }
-        Some((inn, out))
+        FreeMibTable(table as *mut std::ffi::c_void);
+        // 无合格网卡返回 None（前端无速率），不返回 (0,0) 冒充无流量
+        if counted == 0 { None } else { Some((inn, out)) }
     }
 }
+
+struct SysinfoPrev {
+    cpu: Option<(u64, u64)>, // (idle, total)
+    net: Option<(u64, u64, std::time::Instant)>, // (in, out, at)
+}
+static SYSINFO_PREV: std::sync::Mutex<Option<SysinfoPrev>> = std::sync::Mutex::new(None);
 
 pub fn sysinfo_sample() -> serde_json::Value {
     let now = std::time::Instant::now();
@@ -3520,21 +3602,37 @@ pub fn sysinfo_sample() -> serde_json::Value {
     let (mut idle, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default());
     let cpu_ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
     let (idle_v, total_v) = (idle.v(), kernel.v() + user.v());
-    let (net_in, net_out) = net_octets().unwrap_or((0, 0));
+    let net = net_octets();
     let (mut cpu_pct, mut net_down, mut net_up) = (None, None, None);
     if let Ok(mut prev) = SYSINFO_PREV.lock() {
-        if let Some((p_idle, p_total, p_in, p_out, p_at)) = *prev {
-            let dt = now.duration_since(p_at).as_secs_f64();
-            if cpu_ok && total_v > p_total {
-                let busy = 1.0 - (idle_v - p_idle) as f64 / (total_v - p_total) as f64;
-                cpu_pct = Some((busy * 100.0).clamp(0.0, 100.0));
+        let old = prev.take();
+        let mut next = SysinfoPrev {
+            cpu: if cpu_ok { Some((idle_v, total_v)) } else { None },
+            net: net.map(|(i, o)| (i, o, now)),
+        };
+        if let Some(p) = old {
+            if let (Some((p_idle, p_total)), true) = (p.cpu, cpu_ok) {
+                if total_v > p_total && idle_v >= p_idle {
+                    let busy = 1.0 - (idle_v - p_idle) as f64 / (total_v - p_total) as f64;
+                    cpu_pct = Some((busy * 100.0).clamp(0.0, 100.0));
+                }
             }
-            if dt > 0.2 {
-                if net_in >= p_in { net_down = Some((net_in - p_in) as f64 / dt); }
-                if net_out >= p_out { net_up = Some((net_out - p_out) as f64 / dt); }
+            if !cpu_ok { next.cpu = p.cpu; } // 采样失败保留基线，不写 0 造尖峰
+            match (p.net, net) {
+                (Some((p_in, p_out, p_at)), Some((net_in, net_out))) => {
+                    let dt = now.duration_since(p_at).as_secs_f64();
+                    // dt>5：窗口关闭/休眠后基线过期，本帧只重建基线（前端显示
+                    // 计算中），不拿长间隔摊薄；计数器回退（网卡重置）同理无速率
+                    if dt > 0.2 && dt <= 5.0 {
+                        if net_in >= p_in { net_down = Some((net_in - p_in) as f64 / dt); }
+                        if net_out >= p_out { net_up = Some((net_out - p_out) as f64 / dt); }
+                    }
+                }
+                (Some(old_net), None) => { next.net = Some(old_net); }
+                _ => {}
             }
         }
-        *prev = Some((idle_v, total_v, net_in, net_out, now));
+        *prev = Some(next);
     }
     // 内存
     let mut mem = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, ..Default::default() };

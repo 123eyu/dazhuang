@@ -70,3 +70,45 @@ export function formatRate(n) {
   const v = Number(n);
   return Number.isFinite(v) && v >= 0 ? `${formatBytes(v)}/s` : '--';
 }
+/** 网络速率口径（stash20，与 win.rs net_octets 同规则，改一处同步另一处）：
+ * 汇总所有活动物理网卡。数据源 GetIfTable2/MIB_IF_ROW2：operStatus=1 为
+ * IfOperStatusUp（注意旧 GetIfTable/MIB_IFROW 的 dwOperStatus 是另一套枚举，
+ * Connected=4/Operational=5、1=Unreachable，误用 ==1 会把真实网卡全过滤掉，
+ * 这正是此前发送/接收恒 0 的根因）。排除回环（type=24）与虚拟/隧道/过滤接口
+ * （hardware=false 或 filter=true，如 Clash TUN/VPN/WSL/Hyper-V 虚拟交换机，
+ * 否则与物理网卡重复计数）；若无任何硬件网卡合格（个别虚拟化环境），退回
+ * 汇总活动非回环非过滤接口，避免再次恒 0。计数器为 64 位累计字节。 */
+export function isCountedInterface(r, fallback = false) {
+  if (!r || Number(r.operStatus) !== 1 || Number(r.type) === 24 || r.filter) return false;
+  return !!r.hardware || !!fallback;
+}
+export function selectCountedInterfaces(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const hw = list.filter(r => isCountedInterface(r, false));
+  return hw.length ? hw : list.filter(r => isCountedInterface(r, true));
+}
+/** 汇总累计收/发字节；无合格网卡返回 null（无速率），不返回 0 冒充无流量。 */
+export function sumInterfaceOctets(rows) {
+  const sel = selectCountedInterfaces(rows);
+  if (!sel.length) return null;
+  let inn = 0; let out = 0;
+  for (const r of sel) { inn += Number(r.inOctets) || 0; out += Number(r.outOctets) || 0; }
+  return { inn, out };
+}
+/** 两样本差分速率（字节/秒）：无基线/计数器回退（网卡重置）/间隔异常返回 null。
+ * dt<=0.2 太密差分噪声大；dt>5 说明窗口关闭或休眠后基线过期，只重建基线，
+ * 不拿长间隔把速率摊薄成近 0。 */
+export function netRate(prev, cur, dtSecs) {
+  if (prev == null || cur == null || dtSecs == null) return null;
+  const p = Number(prev); const c = Number(cur); const dt = Number(dtSecs);
+  if (!Number.isFinite(p) || !Number.isFinite(c) || !Number.isFinite(dt)) return null;
+  if (dt <= 0.2 || dt > 5 || c < p) return null;
+  return (c - p) / dt;
+}
+/** 网络行文案：首帧/重开窗无基线（null）先显示计算中，连续多帧仍无数据才 --。 */
+export function formatNetRate(n, nullStreak = 0) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n)) || Number(n) < 0) {
+    return nullStreak <= 2 ? '计算中…' : '--';
+  }
+  return formatRate(n);
+}

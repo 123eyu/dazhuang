@@ -53,7 +53,7 @@ shotReactEvent(st, 'end', 201, 3);
 ok(st.until === 203, '重复 end 不延长保持');
 // 7 两窗边缘完全透明：无 padding 环、无阴影、builder 透明底色
 const stashCss = rd('src/css/stash.css'); const sysCss = rd('src/css/sysinfo.css');
-ok(stashCss.includes('#stash-root { width: 100vw; height: 100vh; padding: 0; }')
+ok(stashCss.includes('#stash-root { position: relative; width: 100vw; height: 100vh; padding: 0; }') // stash22 预览层定位锚点，padding 仍 0
   && !stashCss.includes('box-shadow: 0 12px 32px'), '抽屉卡片贴窗边无边条无阴影');
 ok(sysCss.includes('#sysinfo-root{height:100%;padding:0}')
   && !sysCss.includes('box-shadow'), '系统信息卡片贴窗边无边条无阴影');

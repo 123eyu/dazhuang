@@ -7,12 +7,14 @@ import { esc } from './shared/modal.js';
 const root = document.getElementById('stash-root');
 let items = [];
 let tab = 'all';
-let vaultItems = null; // null=未解锁/未加载
+let vaultItems = null;
+let vaultState = 'unknown'; // unknown=未向 Rust 校验（显示加载中）/ locked / unlocked；不得把 unknown 当锁定渲染
 let sel = 0;
 let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选（stash9）
 let dragOutSuppressExpiry = 0; // 拖出结束后的误复制抑制过期时刻（stash10）
 let dragOutCleanup = null;
 let toastTimer = 0;
+let preview = null; // stash22 抽屉内大图预览 { id, name, w, h, url }；null=未开，抽屉不退出
 
 function toast(msg) {
   const el = root.querySelector('.toast');
@@ -28,7 +30,8 @@ function visible() {
 }
 
 function vaultBody() {
-  if (vaultItems === null) {
+  if (vaultState === 'unknown') return '<div class="empty">加载中…</div>';
+  if (vaultState === 'locked' || vaultItems === null) {
     return `<div class="empty">密码本已锁定<br>
       <input id="vault-pw" type="password" placeholder="主密码" style="margin:10px 0;padding:7px 10px;border-radius:8px;border:1px solid #ccc;width:170px">
       <br><button id="vault-unlock" style="padding:7px 18px;border-radius:8px;border:0;background:#e8730c;color:#fff;cursor:pointer">解锁</button>
@@ -50,14 +53,26 @@ function vaultBody() {
 }
 
 async function refreshVault() {
-  const st = await bridge.vaultStatus();
-  if (!st.exists || !st.unlocked) { vaultItems = null; render(); return; }
+  // 进入密码区/打开抽屉先清缓存并置 unknown：自动锁可能已到期，
+  // 校验完成前既不显示旧明文、也不误报锁定（自动锁 0=免密进入，
+  // Rust 凭本机凭据自动解锁，首进/重启都直接看到条目，stash19/20）
+  vaultState = 'unknown'; vaultItems = null;
+  if (tab === 'vault') render();
+  let st = await bridge.vaultStatus();
+  if (!st.exists) { // 抽屉刚建窗 invoke 可能未就绪误报不存在，稍后重试一次再定性
+    await new Promise(r => setTimeout(r, 300));
+    st = await bridge.vaultStatus();
+  }
+  if (!st.exists || !st.unlocked) { vaultState = 'locked'; vaultItems = null; render(); return; }
   const data = await bridge.vaultList();
-  vaultItems = data ? (data.items || []) : null;
+  if (!data) { vaultState = 'locked'; vaultItems = null; render(); return; }
+  vaultState = 'unlocked';
+  vaultItems = data.items || [];
   render();
 }
 
 function render() {
+  const prevScroll = root.querySelector('#list')?.scrollTop || 0;
   const list = visible();
   if (sel >= list.length) sel = Math.max(0, list.length - 1);
   const textN = items.filter(i => i.kind === 'text').length;
@@ -72,6 +87,7 @@ function render() {
       <div class="cell ${i === sel ? 'sel' : ''}" data-id="${esc(it.id)}" data-i="${i}" title="${esc(it.name || '图片')} ${it.w}×${it.h}">
         <img src="${it.thumb || ''}" alt="" draggable="false">
         ${it.pinned ? '<span class="pin">★</span>' : ''}${picked.selected.includes(it.id) ? '<span class="check">✓</span>' : ''}
+        <button class="zoom" data-op="zoom" title="放大查看（抽屉不退出）">🔍</button>
         <span class="badge">${stashTimeLabel(it.ts)}</span>
       </div>`).join('')}</div>`;
   } else {
@@ -83,6 +99,7 @@ function render() {
           <div class="meta">${it.w}×${it.h} · ${stashTimeLabel(it.ts)} ${it.pinned ? '<span class="pin">★ 置顶</span>' : ''}</div>
         </div>
         <div class="ops">
+          <button data-op="zoom" title="放大查看（抽屉不退出）">🔍</button>
           <button data-op="pin" title="${it.pinned ? '取消置顶' : '置顶'}">★</button>
           <button data-op="del" title="删除">✕</button>
         </div>
@@ -113,15 +130,45 @@ function render() {
           `<button role="tab" data-tab="${k}" class="${tab === k ? 'active' : ''}">${n}</button>`).join('')}
       </div>
       <div class="list" id="list">${body}</div>
-      <div class="foot"><span>${tab === 'vault' ? '复制后自动清剪贴板，不回流暂存箱' : '点击直接粘贴到光标处（可在管理页关闭）'}</span><span>↑↓ 选择 · Enter 复制</span></div>
+      <div class="foot"><span>${tab === 'vault' ? '复制后自动清剪贴板，不回流暂存箱' : '点击直接粘贴到光标处（可在管理页关闭）· 🔍 放大查看'}</span><span>↑↓ 选择 · Enter 复制</span></div>
       <div class="toast"></div>
-    </div>`;
+    </div>${preview ? `
+    <div class="preview" id="preview" role="dialog" aria-label="图片放大预览">
+      <div class="preview-head"><span>${esc(preview.name || '图片')} · ${preview.w}×${preview.h}</span>
+        <button class="icon-btn" id="preview-close" title="关闭预览 (Esc)">✕</button></div>
+      <div class="preview-body">${preview.url
+        ? `<img src="${preview.url}" alt="" draggable="false">`
+        : '<div class="empty">加载中…</div>'}</div>
+      <div class="preview-foot">Esc 或点空白处关闭，回到抽屉原位置</div>
+    </div>` : ''}`;
   bind();
+  const listEl = root.querySelector('#list');
+  if (listEl && prevScroll) listEl.scrollTop = prevScroll;
 }
 
 async function refresh() {
   const data = await bridge.stashList();
   items = (data && data.items) || [];
+  if (preview && !items.some(i => i.id === preview.id)) preview = null;
+  render();
+}
+
+async function openPreview(it) {
+  if (!it || it.kind !== 'image') return;
+  preview = { id: it.id, name: it.name, w: it.w, h: it.h, url: '' };
+  render();
+  try {
+    const url = await bridge.stashImageData(it.id);
+    if (!preview || preview.id !== it.id) return; // 已关/已切走，丢弃迟到结果
+    preview.url = url || it.thumb || '';
+    render();
+  } catch (err) {
+    if (preview && preview.id === it.id) { preview = null; render(); toast(String(err)); }
+  }
+}
+function closePreview() {
+  if (!preview) return;
+  preview = null;
   render();
 }
 
@@ -163,6 +210,11 @@ window.addEventListener('mouseup', () => {
 
 function bind() {
   bindDrag();
+  const pv = root.querySelector('#preview');
+  if (pv) {
+    root.querySelector('#preview-close').addEventListener('click', closePreview);
+    pv.addEventListener('click', e => { if (!e.target.closest('img')) closePreview(); });
+  }
   root.querySelector('#btn-close').addEventListener('click', () => bridge.stashCloseDrawer());
   root.querySelector('#btn-manage').addEventListener('click', async () => {
     await bridge.stashCloseDrawer();
@@ -243,7 +295,8 @@ function bind() {
       if (opBtn && it) {
         e.stopPropagation();
         const op = opBtn.dataset.op;
-        if (op === 'pin') { await bridge.stashPin(it.id, !it.pinned); refresh(); }
+        if (op === 'zoom') { openPreview(it); }
+        else if (op === 'pin') { await bridge.stashPin(it.id, !it.pinned); refresh(); }
         else if (op === 'del') { await bridge.stashDelete(it.id); refresh(); }
         else if (op === 'remind') {
           await bridge.setPanelPrefill(it.text || '');
@@ -264,6 +317,10 @@ function bind() {
 
 document.addEventListener('keydown', e => {
   const list = visible();
+  if (preview) {
+    if (e.key === 'Escape') closePreview();
+    return;
+  }
   if (e.key === 'Escape') {
     if (picked.selected.length) { picked = { selected: [], anchor: null }; render(); return; }
     bridge.stashCloseDrawer(); return;
@@ -292,13 +349,15 @@ document.addEventListener('keydown', e => {
 
 async function boot() {
   try { await bridge.init(); } catch (_) { /* 忽略 */ }
-  bridge.on('stash-open', () => { sel = 0; picked = { selected: [], anchor: null }; refresh(); });
+  bridge.on('stash-open', () => { sel = 0; picked = { selected: [], anchor: null }; refresh(); if (tab === 'vault') refreshVault(); });
   bridge.on('stash-changed', () => refresh());
   bridge.on('stash-closed', () => {
     // 关抽屉释放缩略图与列表内存，不常驻
     items = [];
     vaultItems = null;
+    vaultState = 'unknown';
     picked = { selected: [], anchor: null };
+    preview = null;
     root.innerHTML = '';
   });
   refresh();

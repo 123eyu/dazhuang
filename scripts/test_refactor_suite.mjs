@@ -1096,7 +1096,12 @@ await test('回归测试：角色助手桌面端导入复用设置页原生导�
     'import_character_zip 必须以调用方窗口为对话框父窗口并归还焦点');
 
   const shotSrc = fs.readFileSync(path.join(root, 'src/js/shot.js'), 'utf8');
-  assert.ok(shotSrc.includes("hit && (tool === 'select' || hit !== 'move')"),
+  // stash21：pointerdown 决策收敛到共享 resolveShotPointerAction，
+  // 裁剪选区四角/四边在任意工具下仍可调（crop-resize），标注点选直接编辑
+  const selSrc = fs.readFileSync(path.join(root, 'src/js/shared/shot_selection.js'), 'utf8');
+  assert.ok(shotSrc.includes('resolveShotPointerAction(cx)')
+    && selSrc.includes("cropHit && cropHit !== 'move') return 'crop-resize'")
+    && shotSrc.includes('beginSelDrag(cx.cropHit, p, ev)'),
     '截图选区四角/四边在任意标注工具下必须始终处于可调整状态');
 });
 
