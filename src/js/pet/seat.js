@@ -1,13 +1,12 @@
 // 桌宠窗口定位、任务栏/窗口吸附落座、多实例状态上报与隐藏控制
 import { bridge } from '../bridge.js';
 import { SCALE_MIN, SCALE_MAX } from '../config.js';
-import { canvas, engine, INST, IS_MAIN, HOVER_DELAY, SHY_HOLD, SLIDE_DUR, S, now, clamp, pushWindowRect, syncDockTarget, syncLazyPause } from './state.js';
+import { canvas, engine, INST, IS_MAIN, HOVER_DELAY, SHY_HOLD, SLIDE_DUR, S, now, clamp, pushWindowRect, syncDockTarget } from './state.js';
 import { monitorAt, headLine, seatAnchorY, seatBottomY, clampToVisibleMonitors } from './geometry.js';
 import { isLoopAction, refreshLayoutNow, stopLayoutPoll, wakeTick } from './main.js';
 
 export function setHidden(hidden) {
   S.hidden = hidden;
-  syncLazyPause(); // 隐藏/恢复同步懒帧暂停（autoHidden 由调用方先置位）
   if (hidden) stopLayoutPoll();
   else { wakeTick(); refreshLayoutNow(); }
   if (IS_MAIN) {
