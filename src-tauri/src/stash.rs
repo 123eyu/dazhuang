@@ -4,7 +4,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const TEXT_MAX_DEFAULT: u64 = 20;
@@ -517,11 +516,6 @@ pub fn apply_limits(cfg_path: &Path, text_max: u64, image_max: u64) {
     let mut idx = load_index(&dir);
     evict(&dir, &mut idx, text_max, image_max);
     let _ = save_index(&dir, &idx);
-}
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-pub fn next_seq() -> u64 {
-    SEQ.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// 拖出文件清单（stash9）：图片给 stash 目录内原文件真实路径；文字拼一个临时 txt

@@ -8,7 +8,7 @@ import { loadMediaFrames } from '../anim_decoder.js';
 import { buildClosedMap, buildClosedGroupsMap, resolveBlinkGroupTiming } from '../eyes.js';
 import { computeAutoFit } from '../matting.js';
 import { computeFrameLayout, projectFramePoint, projectNormPoint, computeEffectMetrics, resolveFxConfig } from '../shared/frame_layout.js';
-import { drawMicroFxRegion, fxRegionActive, isFxTrigger, isMicroOverlayFxMode, defaultTearParticlesSuppressed, isUneditedDefaultTearsRegion, fallbackBoardRegion } from '../shared/micro_fx.js';
+import { drawMicroFxRegion, fxRegionActive, isFxTrigger, defaultTearParticlesSuppressed, rawFxRegions, renderableFxRegions, fallbackBoardRegion } from '../shared/micro_fx.js';
 import { perfParticleCount, adaptiveFxDensity, fxEmaNext } from '../shared/perf_mode.js';
 import { avoidPool } from '../shared/inst_dedup.js';
 import { resolveInteractSlot } from '../shared/interact_logic.js';
@@ -2011,8 +2011,7 @@ export class Engine {
     const eff = (meta && meta.effects) || {};
     const cfg = this._effMicroCfg ? this._effMicroCfg(meta, eff.microMotion, 0) : null;
     if (!cfg || cfg.enabled === false) return [];
-    if (Array.isArray(cfg.regions) && cfg.regions.length) return cfg.regions;
-    return Array.isArray(cfg.box) ? [cfg] : [];
+    return rawFxRegions(cfg);
   }
 
   /**
@@ -2406,16 +2405,11 @@ export class Engine {
     const _fxFrameIdx = frame ? frame.idx : 0;
     const _mFxCfg = this._effMicroCfg(meta, eff.microMotion, _fxFrameIdx);
     // 旧包只有单框 microMotion{mode,box}（无 regions）时同样渲染特效，与角色助手预览口径一致
-    const _mFxRawRegs = (_mFxCfg && Array.isArray(_mFxCfg.regions) && _mFxCfg.regions.length)
-      ? _mFxCfg.regions
-      : ((_mFxCfg && Array.isArray(_mFxCfg.box)) ? [_mFxCfg] : []);
+    const _mFxRawRegs = rawFxRegions(_mFxCfg);
     // 非 cry 动作上未编辑的默认实化泪珠不渲染（只属于勾选连戳哭泣的动作）；
-    // 真编辑过的泪珠是用户配置，照常渲染
+    // 真编辑过的泪珠是用户配置，照常渲染（判定单源 renderableFxRegions）
     const _cryBound = !!(this.charSpec && this.charSpec.bindings && this.charSpec.bindings.cry === this.act);
-    const _mFxRegs = (_mFxCfg && _mFxCfg.enabled !== false)
-      ? _mFxRawRegs.filter(r => r && r.enabled !== false && isMicroOverlayFxMode(r.mode) && Array.isArray(r.box) && r.box.length >= 4
-        && (_cryBound || !isUneditedDefaultTearsRegion(r)))
-      : [];
+    const _mFxRegs = renderableFxRegions(_mFxCfg, _cryBound);
     // 提醒有文字但当前动作没配提醒牌选区：按默认框兜底举牌，文字不丢失
     // （关掉的 board / noDefaultBoard / 整组关闭时 fallback 返回 null，尊重用户配置）
     if (this.board && this.board.text) {

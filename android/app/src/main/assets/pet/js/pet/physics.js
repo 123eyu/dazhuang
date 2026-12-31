@@ -11,7 +11,9 @@ import { instCollideEnabled, collideStep } from '../shared/inst_collide.js';
 import { visibleThrowEdges, resolveThrowWallX } from '../shared/throw_wall.js';
 import { visibleOffsets, stepBilliard } from '../shared/billiard.js';
 import { unionBoxes } from '../shared/android_crop.js';
-import { interactPointerDown, interactPointerMove, interactPointerUp, interactCancel, interactSuppressDrag, interactReleaseSuppressDragIfFar, interactPressDragThreshold } from './interact.js';
+import { interactPointerDown, interactPointerMove, interactPointerUp, interactCancel, interactSuppressDrag, interactReleaseSuppressDragIfFar, interactPressDragThreshold, interactGesture } from './interact.js';
+import { holdBaseline, holdMoveCancels } from '../shared/ring_hold.js';
+import { devOverlayOn } from '../shared/dev_overlay.js';
 
 // ---------- 吸附屏幕边缘偷看 ----------
 // 多屏拼接时，相邻两块屏幕之间的公共接缝不是真正的屏幕外边，贴边偷看应避开接缝，
@@ -371,7 +373,7 @@ export function activateDragMotion(t = now(), cursor = null) {
   if (!S.dragging || !S.dragGrab || S.dragGrab.moved || S.ring || S.ringOpening) return false;
   if (interactSuppressDrag()) return false; // 摸头/按压手势不拎起
   S.dragGrab.moved = true;
-  cancelHold();
+  cancelHold('drag-activate');
   S.snapHold = null; // 真正拖动后才解除手动吸附保持，松手按新落点决定
   engine.dragging = true;
   engine.resetDragPendulum();
@@ -425,7 +427,14 @@ export function onPointerDown(e) {
     : (rt0 ? rt0.x : e.screenX);
   const ptY0 = Number.isFinite(e.clientY) ? S.y + e.clientY
     : (rt0 ? rt0.y : e.screenY);
-  startHold(e.clientX, e.clientY, ptX0, ptY0);
+  // 长按基线必须与移动比较同单位（stash25）：桌面移动比的是 e.screenX
+  // （CSS px），基线就用按下时的 e.screenX；旧基线 S.x（物理 px）+
+  // clientX（CSS px）在 DPI 150% 下与 screenX 差数百 px，首次微动即
+  // 误取消圆环长按。ptX0 仍供安卓拖拽基准，口径不变。
+  const [holdX0, holdY0] = holdBaseline({
+    desktop: bridge.isDesktop(), screenX: e.screenX, screenY: e.screenY, ptX: ptX0, ptY: ptY0,
+  });
+  startHold(e.clientX, e.clientY, holdX0, holdY0);
   S.cfg.stat.touch = (S.cfg.stat.touch || 0) + 1;
   S.dirty = true;
   const wasPhys = !!S.phys;
@@ -442,6 +451,15 @@ export function onPointerDown(e) {
   S.lastPtrAt = now();
   S.dragPrev = isInUserLoop(engine.act) ? engine.act : pickUserLoopAction(S.dragPrev);
   if (!fromPeek) interactPointerDown(e);
+  if (bridge.isDesktop() && devOverlayOn(S.cfg && S.cfg.pet)) {
+    const g = interactGesture();
+    log('ring-diag: down head=' + (g ? g.head : 'none')
+      + ' headKnown=' + (g ? g.headKnown : 'none')
+      + ' nx=' + (g && Number.isFinite(g.nx) ? g.nx.toFixed(2) : '?')
+      + ' ny=' + (g && Number.isFinite(g.ny) ? g.ny.toFixed(2) : '?')
+      + ' ring_menu=' + (S.cfg && S.cfg.pet ? S.cfg.pet.ring_menu : '?')
+      + ' scale=' + (S.coordScale || 1));
+  }
   bridge.setDragging(true);
   wakeTick();
   try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
@@ -551,9 +569,16 @@ export function onPointerMove(e) {
     : (Number.isFinite(fbX) ? fbX : (Number.isFinite(e.screenX) ? e.screenX : e.clientX));
   const curY = (rt && Number.isFinite(rt.y)) ? rt.y
     : (Number.isFinite(fbY) ? fbY : (Number.isFinite(e.screenY) ? e.screenY : e.clientY));
-  // 按住判定用屏幕坐标：桌面端真正拖动后才会移动窗口，避免 clientX/Y 相对变化误取消按住
+  // 按住判定用屏幕坐标：桌面端真正拖动后才会移动窗口，避免 clientX/Y 相对变化误取消按住。
+  // 桌面只认 e.screenX 与按下基线同源比较（stash25），screenX 缺失时不判，
+  // 拖拽起手仍由 pollDragCursor 真实光标把关，不会因跳过这里而拖不动。
   if (S.holdStartAt && Number.isFinite(S.holdScreenX)) {
-    if (Math.hypot(curX - S.holdScreenX, curY - S.holdScreenY) > 10) cancelHold();
+    const desktop = bridge.isDesktop();
+    const dist = desktop
+      ? (Number.isFinite(e.screenX) && Number.isFinite(e.screenY)
+        ? Math.hypot(e.screenX - S.holdScreenX, e.screenY - S.holdScreenY) : NaN)
+      : Math.hypot(curX - S.holdScreenX, curY - S.holdScreenY);
+    if (holdMoveCancels({ desktop, dist })) cancelHold('move dist=' + dist.toFixed(1));
   }
   // 桌面端统一由 pollDragCursor 在获得真实 cursorPos 后激活拖拽，避免双重起手与窗口瞬移
   if (bridge.isDesktop()) {
@@ -846,7 +871,12 @@ export function startHold(x, y, sx, sy) {
   S.holdScreenY = Number.isFinite(sy) ? sy : NaN;
 }
 
-export function cancelHold() {
+export function cancelHold(reason) {
+  // 开发者模式诊断（stash25）：圆环不出时回传日志看长按死在哪一步
+  if (reason && S.holdStartAt && devOverlayOn(S.cfg && S.cfg.pet)) {
+    log('ring-diag: cancelHold reason=' + reason
+      + ' el=' + (now() - S.holdStartAt).toFixed(2) + 's');
+  }
   S.holdStartAt = 0;
 }
 

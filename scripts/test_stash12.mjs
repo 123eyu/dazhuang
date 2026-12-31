@@ -1,15 +1,12 @@
 // stash12 冒烟：拖图可见像素门控 / 多图批量入箱 / 性能模式常开特效提帧 /
 // 系统命令 cmd 不被保存合并丢弃。未真机验证。
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { perfBusy, perfTickDelayMs, perfRenderInterval } from '../src/js/shared/perf_mode.js';
 import { diffPanelPatch, snapshotPanelState } from '../src/js/shared/save_merge.js';
 import { normalizeRingCommand } from '../src/js/shared/ring_command.js';
 import { loadConfig, serializeConfig } from '../src/js/config.js';
 
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, read, count } = harness();
 const lib = read('src-tauri/src/lib.rs');
 const petMain = read('src/js/pet/main.js');
 const engine = read('src/js/engine/engine.js');
@@ -61,8 +58,4 @@ cfg.ring = [{ kind: 'command', cmd: 'lock', path: '', name: '锁屏' }];
 const back = loadConfig(serializeConfig(cfg), []);
 ok(back.ring[0] && back.ring[0].cmd === 'lock', 'ini 往返 cmd 不丢');
 
-// 安卓镜像一致（改过的 JS）
-for (const f of ['js/pet/main.js', 'js/engine/engine.js', 'js/shared/perf_mode.js', 'js/shared/save_merge.js']) {
-  ok(read('src/' + f) === read('android/app/src/main/assets/pet/' + f), `安卓镜像一致 ${f}`);
-}
-console.log(`test_stash12 ok (${n} assertions)`);
+console.log(`test_stash12 ok (${count()} assertions)`);

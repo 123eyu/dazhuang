@@ -1,15 +1,12 @@
 // stash11 冒烟：按 kaiwen 真实操作顺序的状态序列 + Win32 调用层核对 +
 // 全特效每帧操作量计数。本机无 Windows 实机：逻辑/参数/计数在此验，
 // 真实窗口层级、OLE 拖入、SendInput 落点只能实机确认（说明里明示）。
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { drawMicroFxRegion, cachedRadialGradient } from '../src/js/shared/micro_fx.js';
 import { adaptiveFxDensity, fxEmaNext } from '../src/js/shared/perf_mode.js';
 import { loadConfig, serializeConfig } from '../src/js/config.js';
 
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, read, count } = harness();
 const win = read('src-tauri/src/win.rs');
 const lib = read('src-tauri/src/lib.rs');
 const zlog = read('src-tauri/src/zorder_logic.rs');
@@ -20,20 +17,19 @@ const bridge = read('src/js/bridge.js');
 
 // ── 1. 置顶：决策表两处洞 ──
 // 序列：面板开着 -> 任务管理器激活盖住面板+桌宠 -> 天花板在遮挡之下不封顶
-ok(zlog.includes('interleaved_ceiling_below_obscurer_does_not_cap'), '交错天花板不封顶回归在 Rust 单测');
-ok(!zlog.includes('.or_else(|| kinds.iter().position(|k| *k == AboveKind::Ceiling))'),
-  '旧封顶兜底已删');
-ok(zlog.includes('topmost_obscurer_reraises_within_band'), 'TOPMOST 遮挡层内重抬回归在 Rust 单测');
-ok(win.includes('topmost_obscurer_above,'), 'scan 上报 topmost 遮挡进决策表');
-ok(win.includes('!is_z_yield_class(&cls)') && win.includes('topmost_obscurer = visual_rect(cur)'),
-  'topmost 遮挡只认普通窗口（排除让位/豁免/自家/popup）');
+ok(!zlog.includes('interleaved_ceiling_below_obscurer_does_not_cap') && !zlog.includes('topmost_obscurer_reraises_within_band'),
+  'stash32 zorder 死表单测已删（口径与 stash31 单决策相反）');
+ok(!zlog.includes('AboveKind') && !zlog.includes('fn z_decision') && !zlog.includes('fn classify_above'),
+  '旧决策表/封顶兜底已删');
+ok(win.includes('obscured = true;'), 'stash31 上方普通遮挡判定在位');
 // PET_DRAGGING 残留看门狗
 ok(win.includes('PET_DRAGGING.store(false, Ordering::Relaxed);')
   && win.includes('if lbutton_down() || rbutton_down()'),
   '拖拽标志残留时鼠标松开自动清除，守护不永久早返回');
 // 前台变化延迟复检
-ok(win.includes('else if event == EVENT_SYSTEM_FOREGROUND && (pin || guard)'),
-  '普通窗口激活后 16/40/70ms 复检补抬');
+ok(win.includes('let trigger = if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_REORDER')
+  && win.includes('schedule_taskbar_recheck();'),
+  '普通窗口激活后 16/40/70ms 复检补抬（z_event 合并条件）');
 // 诊断证据
 ok(win.includes('pub fn z_diag()') && lib.includes('z-diag {}'),
   '开发者模式落 Z 序诊断行到 dazhuang.log');
@@ -131,4 +127,4 @@ ok(fxEmaNext(0, 16) === 16 && fxEmaNext(10, 20) > 10 && fxEmaNext(10, 20) < 20, 
 // 无 shadowBlur（最贵绘制属性）出现在微特效路径
 ok(!read('src/js/shared/micro_fx.js').includes('shadowBlur'), '微特效无 shadowBlur');
 
-console.log(`test_stash11 ok (${n} assertions) ops=${JSON.stringify(ops)}`);
+console.log(`test_stash11 ok (${count()} assertions) ops=${JSON.stringify(ops)}`);

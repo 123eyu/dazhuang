@@ -8,7 +8,6 @@ import android.webkit.WebView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -23,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 原生 JS Bridge：悬浮桌宠服务和独立设置页 Activity 共用同一份配置（SharedPreferences）。
  * 两者各有独立的 WebView 实例，各自持有一个 PetBridge。
- * - closeAction：Activity 场景传入 { finish() }；Service 场景传入 null（走 setPanel 关闭）。
+ * - closeAction：Activity 场景传入 { finish() }；Service 场景传入 null（桌宠页无面板可关，closePanel 为空操作）。
  */
 class PetBridge(
     private val ctx: Context,
@@ -169,11 +168,6 @@ class PetBridge(
         if (ctx is PetOverlayService) ctx.setHitMask(w, h, cells)
     }
 
-    /** 像素级 TouchableRegion 是否生效；false 时前端回退紧缩窗口裁切 */
-    @JavascriptInterface
-    fun isTouchRegionActive(): Boolean =
-        (ctx as? PetOverlayService)?.isTouchRegionActive() ?: false
-
     /** 安卓：静态裁切矩形（相对画布左上角，逻辑 dp），窗口收缩到人物范围，透明留白不挡点击 */
     @JavascriptInterface
     fun setCropRect(x: Int, y: Int, w: Int, h: Int) {
@@ -206,7 +200,6 @@ class PetBridge(
                 try { act() } catch (_: Exception) {}
             }
         }
-        if (ctx is PetOverlayService) ctx.setPanel(false, "home")
     }
 
     @JavascriptInterface
@@ -353,25 +346,9 @@ class PetBridge(
         }
     }
 
-    /** 只认 [pet] 节字段，与桌面 Rust ini_get 按节解析一致 */
-    private fun readPetIni(key: String): String? {
-        val ini = prefs.getString("ini", "") ?: ""
-        var cur = ""
-        for (raw in ini.lineSequence()) {
-            val line = raw.trim()
-            if (line.isEmpty() || line.startsWith(";") || line.startsWith("#")) continue
-            if (line.startsWith("[") && line.endsWith("]")) {
-                cur = line.substring(1, line.length - 1).trim()
-                continue
-            }
-            if (cur != "pet") continue
-            val i = line.indexOf('=')
-            if (i > 0 && line.substring(0, i).trim() == key) {
-                return line.substring(i + 1).trim()
-            }
-        }
-        return null
-    }
+    /** 只认 [pet] 节字段，与桌面 Rust ini_get 按节解析一致（共享 iniGet） */
+    private fun readPetIni(key: String): String? =
+        iniGet(prefs.getString("ini", "") ?: "", "pet", key)
 
     private fun betaEnabled(): Boolean = readPetIni("beta_update") == "1"
 
@@ -466,21 +443,6 @@ class PetBridge(
         return v
     }
 
-    private fun httpGetWithTimeout(url: String, timeoutMs: Int): String {
-        val conn = openHttp(url).apply {
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            setRequestProperty("User-Agent", USER_AGENT)
-        }
-        return try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw Exception("服务器返回 $code")
-            conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     private fun httpGetFallback(url: String): String {
         val cands = betaCandidates(url)
         var last: Exception? = null
@@ -489,7 +451,7 @@ class PetBridge(
             val u = cands[i]
             val isFastDirect = (i == 0 && cands.size > 1 && u == url)
             try {
-                return if (isFastDirect) httpGetWithTimeout(u, DIRECT_FAST_TIMEOUT_MS) else httpGet(u)
+                return if (isFastDirect) httpGet(u, DIRECT_FAST_TIMEOUT_MS, DIRECT_FAST_TIMEOUT_MS) else httpGet(u)
             } catch (e: ProxyConfigException) {
                 throw e
             } catch (e: java.net.SocketTimeoutException) {
@@ -822,15 +784,16 @@ class PetBridge(
         }
     }
 
-    private fun httpGet(url: String): String {
+    /** GET 文本（正式清单/测试版 API 共用）：connect/read 超时可调，
+     *  404 等错误页不能当清单 JSON 解析后被吞成「已是最新」 */
+    private fun httpGet(url: String, connectMs: Int = 15000, readMs: Int = 20000): String {
         val conn = openHttp(url).apply {
-            connectTimeout = 15000
-            readTimeout = 20000
+            connectTimeout = connectMs
+            readTimeout = readMs
             requestMethod = "GET"
             setRequestProperty("User-Agent", USER_AGENT)
         }
         try {
-            // 404 等错误页不能当清单 JSON 解析后被吞成「已是最新」
             if (conn.responseCode !in 200..299) {
                 throw Exception("服务器返回 HTTP " + conn.responseCode)
             }

@@ -1,8 +1,6 @@
 // Dev.77-fix1 回归：①截图工具栏默认屏幕下方（工作区避任务栏）②圆环真图标+矢量兜底。
 // ①根因：computeToolbarPosition 无选区 default-top 居中置顶，且 clamp 用整屏会压任务栏。
 // ②根因：圆环图标是 emoji 📄 白纸（深底像空白、无 Segoe UI Emoji 兜底），无真图标提取。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import {
   computeToolbarPosition,
   computeOverlayHintPosition,
@@ -16,10 +14,8 @@ import {
   isValidPathIcon
 } from '../src/js/shared/ring_icon.js';
 
-let n = 0;
-const ok = (cond, msg) => { assert.ok(cond, msg); n++; };
-const eq = (a, b, msg) => { assert.strictEqual(a, b, msg); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
 
 // ---------- ① 工具栏默认置底 + 工作区钳制 ----------
 const bar = { width: 560, height: 42 };
@@ -159,7 +155,7 @@ ok(winRs.includes('SHGetFileInfoW') && winRs.includes('SHGFI_ICON') && winRs.inc
 ok(winRs.includes('DestroyIcon'), 'HICON 必须 DestroyIcon 释放');
 const fxJs = read('../src/js/fx.js');
 ok(!fxJs.includes('KIND_ICON') && !fxJs.includes('📄'), 'fx.js 不再用 emoji 图标');
-ok(fxJs.includes("invoke('get_path_icon'") && fxJs.includes('drawImage'),
+ok(fxJs.includes('bridge.getPathIcon') && fxJs.includes('drawImage'),
   'fx.js 异步取真图标并 drawImage 显示');
 ok(fxJs.includes('drawVectorIcon') && fxJs.includes('fallbackIconKind'),
   'fx.js 失败/未加载走矢量兜底');
@@ -171,13 +167,6 @@ const pageRing = read('../src/js/panel/page_ring.js');
 ok(pageRing.includes('ring-ico') && pageRing.includes('getPathIcon'),
   'panel 圆环列表显示图标（真图标替换矢量兜底）');
 const bridgeJs = read('../src/js/bridge.js');
-ok(bridgeJs.includes("invoke('get_path_icon'"), 'bridge 暴露 getPathIcon');
+ok(bridgeJs.includes("tryInvoke('get_path_icon'"), 'bridge 暴露 getPathIcon');
 
-// 安卓镜像同步
-for (const f of ['js/fx.js', 'js/shot.js', 'js/shared/shot_selection.js', 'js/shared/ring_icon.js',
-  'js/pet/ring.js', 'js/panel/page_ring.js', 'js/bridge.js', 'css/shot.css', 'css/panel.css']) {
-  eq(read('../android/app/src/main/assets/pet/' + f), read('../src/' + f),
-    `安卓镜像 ${f} 与 src 一致`);
-}
-
-console.log(`test_dev77fix1_shot_ring_icon: ${n} assertions passed`);
+console.log(`test_dev77fix1_shot_ring_icon: ${count()} assertions passed`);

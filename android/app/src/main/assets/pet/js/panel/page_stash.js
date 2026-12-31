@@ -3,17 +3,17 @@
 import { bridge } from '../bridge.js';
 import {
   PS, esc, toast, scheduleSave, save, bindSwitches, switchHtml,
-  cancelHotkeyCapture, normalizeHotkey, openModalDialog,
+  cancelHotkeyCapture, bindHotkeyCapture, openModalDialog,
 } from './store.js';
-import { filterStashItems, stashTimeLabel, normalizeStashMax, applyStashSelect, selectAllStash, stashDragPayload, dragOutSuppressUntil, isDragOutClickSuppressed } from '../shared/stash_logic.js';
+import { filterStashItems, stashTimeLabel, normalizeStashMax, selectAllStash, stashItemTitle, stashSourceLabel } from '../shared/stash_logic.js';
+import { createStashDragState, bindStashDragOut, stashDragClickSuppressed, stashSelectClick } from '../shared/stash_dom.js';
 
 let stashItems = [];
 let stashTab = 'all';
 let stashQuery = '';
 let stashDir = '';
 let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选拖出（stash9）
-let dragOutSuppressExpiry = 0;
-let dragOutCleanup = null;
+const dragState = createStashDragState();
 
 function itemsHtml() {
   const list = filterStashItems(stashItems, stashTab, stashQuery);
@@ -27,8 +27,8 @@ function itemsHtml() {
         ? `<img src="${it.thumb || ''}" alt="" draggable="false" style="width:52px;height:52px;object-fit:cover;border-radius:9px;flex:none;border:1px solid rgb(var(--line))">`
         : ''}
       <div class="grow" style="min-width:0">
-        <div style="font-size:13px;line-height:1.5;word-break:break-all;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(it.kind === 'image' ? (it.name || '图片') : (it.text || ''))}</div>
-        <div class="desc">${it.kind === 'image' ? `${it.w}×${it.h} · ` : ''}${stashTimeLabel(it.ts)}${it.pinned ? ' · ★ 置顶' : ''}${it.source === 'shot' ? ' · 截图' : it.source === 'drop' ? ' · 拖入' : ''}</div>
+        <div style="font-size:13px;line-height:1.5;word-break:break-all;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(stashItemTitle(it))}</div>
+        <div class="desc">${it.kind === 'image' ? `${it.w}×${it.h} · ` : ''}${stashTimeLabel(it.ts)}${it.pinned ? ' · ★ 置顶' : ''}${stashSourceLabel(it) ? ' · ' + stashSourceLabel(it) : ''}</div>
       </div>
       <div style="display:flex;gap:4px;flex:none">
         ${it.kind === 'text' ? `<button class="btn ghost" data-op="remind" data-id="${esc(it.id)}" title="用这条文字加提醒">提醒</button>` : ''}
@@ -161,46 +161,17 @@ export function renderStash() {
         if (dirInput && stashDir && document.activeElement !== dirInput
           && !PS.cfg.pet.stash_dir) dirInput.placeholder = `默认位置：${stashDir}`;
         box.querySelectorAll('[data-row-id]').forEach(row => {
-          row.addEventListener('mousedown', e => {
-            if (e.button !== 0 || e.target.closest('[data-op]')) return;
-            e.preventDefault(); // 关原生 img 单图拖拽，别抢 OLE 多文件拖出（stash10）
-            if (dragOutCleanup) dragOutCleanup();
-            const startX = e.clientX, startY = e.clientY;
-            const dragId = row.dataset.rowId;
-            let started = false;
-            const cleanup = () => {
-              window.removeEventListener('mousemove', onMove);
-              window.removeEventListener('mouseup', cleanup);
-              window.removeEventListener('blur', cleanup);
-              if (dragOutCleanup === cleanup) dragOutCleanup = null;
-            };
-            const onMove = async ev => {
-              if (started || Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
-              started = true;
-              const payload = stashDragPayload(filterStashItems(stashItems, stashTab, stashQuery), picked.selected, dragId);
-              try {
-                const dropped = await bridge.stashDragOut(payload.ids);
-                if (dropped) toast(`已拖出 ${payload.ids.length} 条`);
-              } catch (err) { toast(String(err)); }
-              finally {
-                cleanup();
-                dragOutSuppressExpiry = dragOutSuppressUntil(Date.now());
-              }
-            };
-            dragOutCleanup = cleanup;
-            window.addEventListener('mousemove', onMove);
-            window.addEventListener('mouseup', cleanup);
-            window.addEventListener('blur', cleanup);
+          bindStashDragOut(row, dragState, {
+            getVisibleItems: () => filterStashItems(stashItems, stashTab, stashQuery),
+            getSelected: () => picked.selected, dragId: row.dataset.rowId,
+            dragOut: ids => bridge.stashDragOut(ids), toast,
           });
-          row.addEventListener('dragstart', e => e.preventDefault());
           row.addEventListener('click', e => {
-            if (isDragOutClickSuppressed(dragOutSuppressExpiry, Date.now()) || e.target.closest('[data-op]')) return;
-            if (e.ctrlKey || e.metaKey || e.shiftKey) {
-              const ids = filterStashItems(stashItems, stashTab, stashQuery).map(x => x.id);
-              picked = applyStashSelect(picked, ids, Number(row.dataset.rowI) || 0,
-                { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
-              refreshList();
-            }
+            if (stashDragClickSuppressed(dragState) || e.target.closest('[data-op]')) return;
+            const selPicked = stashSelectClick(e, picked,
+              filterStashItems(stashItems, stashTab, stashQuery).map(x => x.id),
+              Number(row.dataset.rowI) || 0);
+            if (selPicked) { picked = selPicked; refreshList(); }
           });
         });
         box.querySelectorAll('[data-op]').forEach(btn => {
@@ -320,6 +291,7 @@ export function renderStash() {
           const res = await bridge.stashSetDir(path);
           PS.cfg.pet.stash_dir = String(path || '').trim();
           if (dirInput) dirInput.value = PS.cfg.pet.stash_dir;
+          save(); // stash_dir 落 pet.ini（stash32 前改完不触发保存、重启回默认）
           toast(res && res.note ? res.note : '存储位置已更新');
           refreshList();
         } catch (err) { toast('存储位置未切换：' + String(err)); }
@@ -348,38 +320,12 @@ export function renderStash() {
         bridge.closePanel();
         setTimeout(() => bridge.startShot(), 260);
       });
-      if (shk && shcap) shcap.addEventListener('click', () => {
-        cancelHotkeyCapture();
-        PS.captureHotkey = true;
-        shcap.textContent = '请按组合键…';
-        const onKey = async e => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (e.key === 'Escape') { cancelHotkeyCapture(); shcap.textContent = '修改'; return; }
-          const { mods, name } = normalizeHotkey(e);
-          if (!name) return;
-          if (!mods.length) { toast('请至少包含一个修饰键'); return; }
-          const accel = [...mods, name].join('+');
-          if (accel === PS.cfg.pet.hide_key || accel === PS.cfg.pet.stash_key) {
-            toast('与已有快捷键相同，请换一个组合');
-            return;
-          }
-          cancelHotkeyCapture();
-          shcap.textContent = '修改';
-          const prev = PS.cfg.pet.shot_key;
-          const ok = await bridge.registerShotHotkey(accel);
-          if (!ok) {
-            shk.value = prev || 'Ctrl+Alt+S';
-            toast('快捷键注册失败，可能已被系统或其它软件占用');
-            return;
-          }
-          shk.value = accel;
-          PS.cfg.pet.shot_key = accel;
-          save();
-          toast('截图快捷键已更新：' + accel);
-        };
-        PS.hotkeyHandler = onKey;
-        document.addEventListener('keydown', onKey, true);
+      bindHotkeyCapture({
+        cap: shcap, input: shk, petKey: 'shot_key',
+        conflictKeys: ['hide_key', 'stash_key'],
+        conflictMsg: '与已有快捷键相同，请换一个组合',
+        register: accel => bridge.registerShotHotkey(accel),
+        fallback: 'Ctrl+Alt+S', successLabel: '截图快捷键已更新：',
       });
 
       const sk = scope.querySelector('#stashkey');
@@ -392,38 +338,12 @@ export function renderStash() {
         save();
         toast('暂存快捷键已禁用');
       });
-      if (sk && scap) scap.addEventListener('click', () => {
-        cancelHotkeyCapture();
-        PS.captureHotkey = true;
-        scap.textContent = '请按组合键…';
-        const onKey = async e => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (e.key === 'Escape') { cancelHotkeyCapture(); scap.textContent = '修改'; return; }
-          const { mods, name } = normalizeHotkey(e);
-          if (!name) return;
-          if (!mods.length) { toast('请至少包含一个修饰键'); return; }
-          const accel = [...mods, name].join('+');
-          if (accel === PS.cfg.pet.hide_key || accel === PS.cfg.pet.shot_key) {
-            toast('与已有快捷键相同，请换一个组合');
-            return;
-          }
-          cancelHotkeyCapture();
-          scap.textContent = '修改';
-          const prev = PS.cfg.pet.stash_key;
-          const ok = await bridge.registerStashHotkey(accel);
-          if (!ok) {
-            sk.value = prev || '';
-            toast('快捷键注册失败，可能已被系统或其它软件占用');
-            return;
-          }
-          sk.value = accel;
-          PS.cfg.pet.stash_key = accel;
-          save();
-          toast('暂存快捷键已更新：' + accel);
-        };
-        PS.hotkeyHandler = onKey;
-        document.addEventListener('keydown', onKey, true);
+      bindHotkeyCapture({
+        cap: scap, input: sk, petKey: 'stash_key',
+        conflictKeys: ['hide_key', 'shot_key'],
+        conflictMsg: '与已有快捷键相同，请换一个组合',
+        register: accel => bridge.registerStashHotkey(accel),
+        fallback: '', successLabel: '暂存快捷键已更新：',
       });
     },
   };

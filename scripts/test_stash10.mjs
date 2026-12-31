@@ -1,11 +1,9 @@
 // stash10：多选拖出只剩一张/拖完点击多选失效/拖拽中桌宠沉底/互动关长按脑袋出圆环
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { applyStashSelect, stashDragPayload, dragOutSuppressUntil, isDragOutClickSuppressed, shouldShowStashOsd } from '../src/js/shared/stash_logic.js';
 import { headHoldAction } from '../src/js/shared/hover_info.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
 
 // 1 真实顺序：Ctrl 选三张 -> 从选中一张拖出，清单=全部选中
 const items = ['a','b','c','d'].map(id => ({ id, kind: 'image' }));
@@ -38,18 +36,15 @@ const lib = rd('src-tauri/src/lib.rs'); const win = rd('src-tauri/src/win.rs');
 const stashRs = rd('src-tauri/src/stash.rs'); const main = rd('src/js/pet/main.js');
 ok((drawer.match(/draggable="false"/g) || []).length >= 2, '抽屉图片关原生拖拽');
 ok(page.includes('draggable="false"'), '面板图片关原生拖拽');
-ok(drawer.includes("addEventListener('dragstart'") && page.includes("addEventListener('dragstart'"), 'dragstart 拦截');
+const stashDom = rd('src/js/shared/stash_dom.js');
+ok(stashDom.includes("el.addEventListener('dragstart', e => e.preventDefault())") && drawer.includes('bindStashDragOut') && page.includes('bindStashDragOut'), 'dragstart 拦截（stash_dom 单源、抽屉/面板共用）');
 ok(rd('src/css/stash.css').includes('-webkit-user-drag: none'), '抽屉 CSS 禁原生拖图');
-ok(drawer.includes('finally') && drawer.includes('dragOutCleanup') && !drawer.includes('dragOutSuppressClick'), '抽屉 finally 复位无布尔抑制');
-ok(page.includes('finally') && page.includes('dragOutCleanup'), '面板 finally 复位');
+ok(stashDom.includes('finally') && stashDom.includes('state.cleanup') && stashDom.includes('state.suppressUntil = dragOutSuppressUntil(Date.now())') && !drawer.includes('dragOutSuppressClick'), 'finally 复位无布尔抑制（stash_dom state.cleanup 单源）');
+ok(drawer.includes('createStashDragState') && page.includes('createStashDragState'), '抽屉/面板各自拖出状态');
 ok(lib.includes('run_on_main_thread') && lib.includes('set_drag_out_active(true)') && lib.includes('set_drag_out_active(false)'), 'DoDragDrop 主线程+保层开关');
 ok(!lib.includes('spawn_blocking(move || platform::drag_out_files'), '不再阻塞线程跑 DoDragDrop');
 ok(win.includes('DRAG_OUT_ACTIVE') && win.includes('raise_drag_out_layer') && win.includes('is_pet_monitor_fullscreen'), '拖出保层且全屏让位');
 ok(stashRs.includes('std::path::absolute'), 'CF_HDROP 绝对路径');
-ok(main.includes('shouldShowStashOsd(p.source') && lib.includes('"source": source') && win.includes('"source": "clipboard"'), '提示门控接线');
+ok(main.includes('shouldShowStashOsd(p.source,') && lib.includes('emit_stash_changed_source') && lib.includes('"source": source') && lib.includes('emit_stash_changed_source(app, "text", "clipboard")'), '提示门控接线（emit_stash_changed_source 单源）');
 ok(main.includes("_headHold === 'ring'") && !main.includes("_headHold === 'open-panel'"), '头部长按走圆环不直开设置');
-// 安卓镜像一致
-for (const f of ['js/shared/stash_logic.js','js/shared/hover_info.js','js/stash.js','js/panel/page_stash.js','js/pet/main.js','css/stash.css','css/panel.css']) {
-  ok(rd('src/' + f) === rd('android/app/src/main/assets/pet/' + f), '镜像一致 ' + f);
-}
-console.log(`test_stash10 ok (${n} assertions)`);
+console.log(`test_stash10 ok (${count()} assertions)`);

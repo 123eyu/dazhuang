@@ -35,12 +35,12 @@ export const MICRO_MODE_LABELS = {
 // 触发方式：常开或某状态/事件期间才显示。事件类由引擎 noteFxEvent 记截止时刻，
 // 状态类（拖拽/提醒/犯困/听歌/打字）由 pet 主循环同步到 engine.fxState。
 export const FX_TRIGGERS = ['always', 'pet', 'poke', 'press', 'warn', 'cry', 'body',
-  'click', 'land', 'drag', 'remind', 'doze', 'music', 'typing', 'shot', 'power', 'unplug', 'lowbatt'];
+  'click', 'land', 'drag', 'remind', 'doze', 'music', 'typing', 'shot', 'power', 'unplug', 'lowbatt', 'findme'];
 export const FX_TRIGGER_LABELS = {
   always: '常开（一直显示）', pet: '摸头时', poke: '戳头时', press: '按压时',
   warn: '连戳警告时', cry: '哭时', body: '戳身体时', click: '点击时',
   land: '落地时', drag: '拖拽时', remind: '提醒时', doze: '犯困时',
-  music: '听歌时', typing: '打字时', shot: '截图时', power: '接通电源时', unplug: '拔掉电源时', lowbatt: '电量低时',
+  music: '听歌时', typing: '打字时', shot: '截图时', power: '接通电源时', unplug: '拔掉电源时', lowbatt: '电量低时', findme: '双击Ctrl找我时',
 };
 // 新建选区默认触发（老包无 trigger 字段不走这里，按 legacy 现行为，见 fxRegionActive）
 export const FX_DEFAULT_TRIGGER = {
@@ -111,6 +111,32 @@ export function withDefaultTearsRegion(regions, cryBound = false) {
   return [...regs, defaultTearsRegion()];
 }
 /**
+ * 顶层 compat 单框残留是否为未编辑默认泪珠（regions 已空/缺失时按单框
+ * 复活的那份）：读入（calibrator）、保存清理（cleanUneditedDefaultTearsCfg）
+ * 共用同一判定，stash32 前两处各写一遍。
+ */
+export function isDefaultTearsCompatCfg(cfg) {
+  return !!(cfg && typeof cfg === 'object'
+    && (Array.isArray(cfg.regions) || cfg.defaultFx === true)
+    && isUneditedDefaultTearsRegion({ ...cfg, defaultFx: true }));
+}
+/** microMotion 配置的原始选区列表（regions 优先，旧包单框 compat 兜底）。 */
+export function rawFxRegions(cfg) {
+  if (!cfg || typeof cfg !== 'object') return [];
+  if (Array.isArray(cfg.regions) && cfg.regions.length) return cfg.regions;
+  return Array.isArray(cfg.box) ? [cfg] : [];
+}
+/**
+ * 运行时可渲染选区：整组关/单框关/非 overlay 模式/坏 box 不渲染；
+ * 非 cry 动作上未编辑的默认实化泪珠不渲染（真编辑过的照常）。
+ */
+export function renderableFxRegions(cfg, cryBound = false) {
+  if (!cfg || cfg.enabled === false) return [];
+  return rawFxRegions(cfg).filter(r => r && r.enabled !== false
+    && isMicroOverlayFxMode(r.mode) && Array.isArray(r.box) && r.box.length >= 4
+    && (cryBound || !isUneditedDefaultTearsRegion(r)));
+}
+/**
  * 清理一个 microMotion 配置里未编辑的默认实化泪珠（非 cry 动作导出/保存时用，
  * 含逐帧 list 与顶层 compat 单框残留）；无可清理时原样返回同一对象，
  * 真编辑过的泪珠与无标记选区一律保留。
@@ -134,8 +160,7 @@ export function cleanUneditedDefaultTearsCfg(cfg) {
         if (!Array.isArray(out.list)) out.enabled = false;
       }
     }
-  } else if ((Array.isArray(cfg.regions) || cfg.defaultFx === true)
-    && isUneditedDefaultTearsRegion({ ...cfg, defaultFx: true })) {
+  } else if (isDefaultTearsCompatCfg(cfg)) {
     // regions 已空但顶层 compat 字段仍是默认泪珠残留，不清会按单框复活
     out = { ...cfg };
     delete out.mode; delete out.box; delete out.trigger; delete out.alwaysOn;

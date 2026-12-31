@@ -23,8 +23,8 @@ assert.ok(kt.indexOf('wm.addView(root, params)') < kt.indexOf('installTouchRegio
 // 3) Proxy identity 方法给真值
 for (const m of ['"hashCode"', '"equals"', '"toString"']) assert.ok(kt.includes(m), `proxy ${m}`);
 
-// 4) 掩膜变化/裁切变化/面板关闭都触发根视图重算 insets
-assert.ok((kt.match(/root\.requestLayout\(\)/g) || []).length >= 3, 'root.requestLayout triggers');
+// 4) 掩膜变化/裁切变化都触发根视图重算 insets（面板关闭一处随全屏面板死路径删除，stash32）
+assert.ok((kt.match(/root\.requestLayout\(\)/g) || []).length >= 2, 'root.requestLayout triggers');
 
 // 5) 区域生成模拟(与 Kotlin rebuildTouchRegionLocked 同公式):
 // 边缘透明格不进区域, 人物不透明格进区域

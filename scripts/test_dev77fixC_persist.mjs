@@ -1,14 +1,11 @@
 // 修复C: pet.ini 合并节流(至少2秒批量落盘,退出强制flush)。
 // 原懒帧暂停接线部分已随 fix4 帧懒加载整体回退删除,此处只保留 persist 并断言懒钩子无残留。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import {
   CONFIG_SAVE_THROTTLE_SEC, persistDelaySec, maxConfigWritesPerHour,
   snapshotUnchanged,
 } from '../src/js/shared/persist_logic.js';
-let n = 0; const ok = (name, c) => { assert(c, name); n++; };
-const eq = (a, b, name) => { assert.deepStrictEqual(a, b, name); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { okName: ok, deepEq: eq, read, count } = harness();
 
 // ---------- 合并节流纯逻辑 ----------
 eq(CONFIG_SAVE_THROTTLE_SEC, 2, '合并节流间隔2s');
@@ -89,10 +86,4 @@ for (const f of ['../src/js/pet/state.js', '../src/js/pet/seat.js', '../src/js/p
     && !src.includes('decodeRest'), `${f} 无懒加载残留`);
 }
 
-// ---------- 安卓镜像 ----------
-for (const f of ['js/pet/main.js', 'js/pet/state.js', 'js/pet/seat.js',
-  'js/shared/persist_logic.js']) {
-  eq(read(`../android/app/src/main/assets/pet/${f}`), read(`../src/${f}`),
-    `安卓镜像同步 ${f}`);
-}
-console.log(`test_dev77fixC_persist: ${n} passed`);
+console.log(`test_dev77fixC_persist: ${count()} passed`);

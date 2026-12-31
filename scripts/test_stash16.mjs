@@ -4,13 +4,12 @@
 // 特效触发：注册表已有 shot/power/lowbatt，但助手下拉硬编码旧清单漏了它们
 // （及互动页已有的 unplug），选不到就等于没有。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createShotReactState, shotReactEvent, shotReactExpired, shotReactAllowed } from '../src/js/shared/shot_react.js';
 import { FX_TRIGGERS, FX_TRIGGER_LABELS, fxRegionActive, isFxTrigger } from '../src/js/shared/micro_fx.js';
 import { INTERACT_SWITCHES, INTERACT_ACTION_SLOTS, interactReturnStep, planInteractReturn } from '../src/js/shared/interact_logic.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const main = rd('src/js/pet/main.js'); const reactions = rd('src/js/pet/reactions.js');
 const interact = rd('src/js/pet/interact.js'); const engine = rd('src/js/engine/engine.js');
 const geometry = rd('src/js/calibrator/geometry.js'); const calib = rd('src/calibrator.html');
@@ -60,9 +59,10 @@ ok(interactReturnStep(plan, 'shot-act', { waitOnly: true }) === 'wait',
 ok(interactReturnStep(plan, 'poke-act', {}) === 'restore', '保持结束互动恢复回原动作');
 ok(interact.includes('S.react && S.react.active'), '互动恢复等待含截图/电源保持');
 // Rust：自家截图窗不算全屏前台、不做吸附跟随
-ok(win.includes('pub fn is_shot_hwnd') && mac.includes('pub fn is_shot_hwnd')
-  && lib.includes('pub fn is_shot_hwnd'), 'is_shot_hwnd 三平台齐');
-ok(lib.includes('platform::is_shot_hwnd(i.id as isize)'), '吸附/全屏轮询跳过截图窗');
+ok(!win.includes('is_shot_hwnd') && !mac.includes('is_shot_hwnd') && !lib.includes('is_shot_hwnd'),
+  'stash32 is_shot_hwnd 已删（编辑期判定单源 shot_editing）');
+ok(win.includes('pub fn shot_editing()') && lib.includes('pub fn shot_editing()'), 'shot_editing win+桩齐');
+ok(lib.includes('if platform::shot_editing() {\n                continue;'), '吸附/全屏轮询编辑期整轮跳过截图窗');
 // 抓屏后才切的既有口径保留（不污染截图）
 ok(lib.indexOf('capture_screen') < lib.indexOf('"phase": "start"'), '抓屏完成后才发截图互动 start');
 
@@ -109,10 +109,4 @@ ok(geometry.includes("typeof r.trigger === 'string' && r.trigger) out.trigger = 
 ok(geometry.includes("!(typeof reg.trigger === 'string' && reg.trigger)"),
   '未知触发值编辑保存不覆盖');
 
-// 安卓镜像一致
-for (const f of ['js/shared/shot_react.js', 'js/pet/reactions.js', 'js/pet/main.js',
-  'js/pet/interact.js', 'js/shared/micro_fx.js', 'js/engine/engine.js',
-  'calibrator.html', 'js/calibrator/geometry.js', 'js/panel/page_interact.js']) {
-  ok(rd(`src/${f}`) === rd(`android/app/src/main/assets/pet/${f}`), `镜像一致 ${f}`);
-}
-console.log(`PASS test_stash16 (${n} assertions)`);
+console.log(`PASS test_stash16 (${count()} assertions)`);

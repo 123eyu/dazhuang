@@ -11,12 +11,12 @@ import {
 const SLOT_LABELS = {
   poke: '戳头动作', pet: '摸头动作', press: '按压动作',
   angry: '连戳警告动作', cry: '哭泣动作',
-  shot: '截图动作', power: '接通电源动作', lowbatt: '电量低动作',
+  shot: '截图动作', power: '接通电源动作', lowbatt: '电量低动作', findme: '双击Ctrl找我动作',
 };
-// 桌面专属互动（安卓无截图入口、电源系统已有，整组隐藏）
-const DESKTOP_ONLY_SWITCHES = ['shot', 'power', 'unplug', 'lowbatt'];
-const DESKTOP_ONLY_SLOTS = ['shot', 'power', 'lowbatt'];
-const DESKTOP_ONLY_LINES = ['shot', 'power', 'unplug', 'lowbatt'];
+// 桌面专属互动（安卓无截图入口，整组隐藏；电源/拔电/低电量安卓已接电池广播，两端都显示）
+const DESKTOP_ONLY_SWITCHES = ['shot', 'findme'];
+const DESKTOP_ONLY_SLOTS = ['shot', 'findme'];
+const DESKTOP_ONLY_LINES = ['shot', 'findme'];
 const SWITCH_ROWS = [
   ['enabled', '互动总开关', '关闭后戳/按压/摸头全部停用，手势回到原来的拖拽、圆环与长按'],
   ['poke', '戳头 / 戳身体', '轻点头部或身体时给反馈'],
@@ -25,7 +25,8 @@ const SWITCH_ROWS = [
   ['shot', '截图互动', '按下截图快捷键/立即截图时切换截图动作，编辑期间保持、关窗后保持一会儿再切回'],
   ['power', '接通电源', '插上电源时切换动作并说话'],
   ['unplug', '拔掉电源', '拔掉电源时也提醒（默认关，怕吵）'],
-  ['lowbatt', '电量低提醒', '电量跌破阈值且未接电源时提醒一次，充电回升后重置'], 
+  ['lowbatt', '电量低提醒', '电量跌破阈值且未接电源时提醒一次，充电回升后重置'],
+  ['findme', '双击 Ctrl 找我', '找不到他时连按两次 Ctrl（左右都算），他会说话并切到找我动作；只听 Ctrl，不记录其他按键'],
   ['escalate', '连戳升级', '短时间连戳先警告、再哭；关闭后连戳只按单戳反馈'],
   ['bubble', '台词气泡', '关闭后只做动作和特效，不弹文字'],
   ['particles', '爱心 / 泪珠特效', '关闭后摸头不冒爱心、哭不掉泪珠（粒子与角色助手选区一起关）'],
@@ -67,7 +68,7 @@ function startStatSync(scope) {
       keys: String(st.keys | 0), touch: String(st.touch | 0),
       poke: String(st.poke | 0), pet: String(st.pet | 0),
       press: String(st.press | 0), cry: String(st.cry | 0),
-      shots: String(st.shots | 0), power: String(st.power | 0), lowbatt: String(st.lowbatt | 0),
+      shots: String(st.shots | 0), power: String(st.power | 0), lowbatt: String(st.lowbatt | 0), findme: String(st.findme | 0),
     };
     for (const [k, v] of Object.entries(values)) {
       const el = scope.querySelector(`[data-stat="${k}"]`);
@@ -114,9 +115,10 @@ export function renderInteract() {
           <div class="row"><div class="grow"><div class="label">按压过</div></div><b data-stat="press">${st.press | 0}</b></div>
           <div class="row"><div class="grow"><div class="label">戳哭过</div></div><b data-stat="cry">${st.cry | 0}</b></div>
           ${mobile ? '' : `
-          <div class="row"><div class="grow"><div class="label">截图次数</div></div><b data-stat="shots">${st.shots | 0}</b></div>
+          <div class="row"><div class="grow"><div class="label">截图次数</div></div><b data-stat="shots">${st.shots | 0}</b></div>`}
           <div class="row"><div class="grow"><div class="label">接通电源</div></div><b data-stat="power">${st.power | 0}</b></div>
-          <div class="row"><div class="grow"><div class="label">电量低提醒</div></div><b data-stat="lowbatt">${st.lowbatt | 0}</b></div>`}
+          <div class="row"><div class="grow"><div class="label">电量低提醒</div></div><b data-stat="lowbatt">${st.lowbatt | 0}</b></div>
+          ${mobile ? '' : `<div class="row"><div class="grow"><div class="label">双击Ctrl找我</div></div><b data-stat="findme">${st.findme | 0}</b></div>`}
         </div>
       </div>
       <div class="section setting-group">
@@ -147,9 +149,10 @@ export function renderInteract() {
           <input class="input num-inline" type="number" id="ia-press" data-ia-dep${dep} min="0.3" max="2" step="0.1" value="${c.pressDur}"></div>
         ${mobile ? '' : `
         <div class="row"><div class="grow"><div class="label">打字结束保持时长（秒）</div><div class="desc">停打后打字表情保持这么久再切回原动作，默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="typing-hold" step="0.5" min="0" value="${Number.isFinite(Number(p.typing_hold)) && Number(p.typing_hold) > 0 ? Number(p.typing_hold) : 3}" aria-label="打字结束保持时长秒"></div>
-        <div class="row"><div class="grow"><div class="label">截图结束保持时长（秒）</div><div class="desc">截图关窗后截图表情保持这么久再切回原动作，默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="shot-hold" data-ia-dep${dep} step="0.5" min="0" value="${Number.isFinite(Number(p.shot_hold)) && Number(p.shot_hold) > 0 ? Number(p.shot_hold) : 3}" aria-label="截图结束保持时长秒"></div>
+        <div class="row"><div class="grow"><div class="label">截图结束保持时长（秒）</div><div class="desc">截图关窗后截图表情保持这么久再切回原动作，默认 3 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="shot-hold" data-ia-dep${dep} step="0.5" min="0" value="${Number.isFinite(Number(p.shot_hold)) && Number(p.shot_hold) > 0 ? Number(p.shot_hold) : 3}" aria-label="截图结束保持时长秒"></div>`}
         <div class="row"><div class="grow"><div class="label">电源事件保持时长（秒）</div><div class="desc">接通电源/电量低动作保持这么久再切回原动作，默认 4 秒；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="power-hold" data-ia-dep${dep} step="0.5" min="0" value="${Number.isFinite(Number(p.power_hold)) && Number(p.power_hold) > 0 ? Number(p.power_hold) : 4}" aria-label="电源事件保持时长秒"></div>
-        <div class="row"><div class="grow"><div class="label">低电量阈值（%）</div><div class="desc">电量跌破此值且未接电源时提醒一次，默认 20；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="lowbatt-pct" data-ia-dep${dep} step="1" min="0" value="${Number.isFinite(Number(p.lowbatt_pct)) && Number(p.lowbatt_pct) > 0 ? Number(p.lowbatt_pct) : 20}" aria-label="低电量阈值百分比"></div>`}
+        <div class="row"><div class="grow"><div class="label">低电量阈值（%）</div><div class="desc">电量跌破此值且未接电源时提醒一次，默认 20；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="lowbatt-pct" data-ia-dep${dep} step="1" min="0" value="${Number.isFinite(Number(p.lowbatt_pct)) && Number(p.lowbatt_pct) > 0 ? Number(p.lowbatt_pct) : 20}" aria-label="低电量阈值百分比"></div>
+        ${mobile ? '' : `<div class="row"><div class="grow"><div class="label">双击 Ctrl 间隔（毫秒）</div><div class="desc">两次按下 Ctrl 间隔不超过此值算双击，默认 400；可填任意正数，上限自设不钳制</div></div><input class="input num-inline" type="number" id="findme-gap" data-ia-dep${dep} step="50" min="0" value="${Number.isFinite(Number(p.findme_gap_ms)) && Number(p.findme_gap_ms) > 0 ? Number(p.findme_gap_ms) : 400}" aria-label="双击Ctrl间隔毫秒"></div>`}
       </div>
       <div class="section setting-group">
         <div class="section-title">常驻标牌</div>
@@ -214,10 +217,10 @@ export function renderInteract() {
           <li><b>连戳升级</b>：2.5 秒内连戳到 ${cc.warnAt} 次先警告，到 ${cc.cryAt} 次就哭约 4 秒；间隔太久怒气清零重计。</li>
           <li><b>头部识别</b>：按当前动作的眼睛位置认头，侧卧、抱腿、被拎起、翻滚时头在哪戳哪都算，不用非得戳画面上方。</li>
           <li><b>不打扰</b>：提醒举牌、打字、听歌、拖拽抛飞、贴边偷看、隐藏时互动自动让路；额外的大壮不响应戳头互动，只有本体跟你玩。</li>
-          ${mob ? '' : '<li><b>截图互动</b>：按下截图快捷键或「立即截图」，他会切到截图动作，编辑期间保持，保存/复制/钉图/取消关窗后保持一会儿再切回并说话；动作、台词、保持时长都在本页改，未绑动作则只说话不切。</li><li><b>电源互动</b>：插上电源切动作说话；电量跌破阈值且没接电源提醒一次，充电回升后重置；拔电源提醒默认关，可在本页开关打开。无电池台式机不触发。</li>'}
+          ${mob ? '' : '<li><b>截图互动</b>：按下截图快捷键或「立即截图」，他会切到截图动作，编辑期间保持，保存/复制/钉图/取消关窗后保持一会儿再切回并说话；动作、台词、保持时长都在本页改，未绑动作则只说话不切。</li><li><b>双击 Ctrl 找我</b>：找不到他时连按两次 Ctrl（左右都算、间隔可在阈值区调），他会说「我在这儿」并切到找我动作（默认张望，可在本页改动作/台词）；只听 Ctrl 本身，不记录其他按键，Ctrl+字母组合不触发。</li><li><b>电源互动</b>：插上电源切动作说话；电量跌破阈值且没接电源提醒一次，充电回升后重置；拔电源提醒默认关，可在本页开关打开。无电池台式机不触发。</li>'}
           <li><b>多只大壮</b>：同屏多只时，右键或按住身体呼出圆环点任意一只都可以，菜单作用于全局设置；各只的动作与皮肤尽量不重复。</li>
           <li><b>互动统计</b>：今日陪伴、敲键与摸头次数在本页顶部查看。</li>
-          <li><b>特效触发</b>：角色助手「特效」页每个特效可选常开一直显示，或摸头/戳头/连戳警告/哭/点击/落地/拖拽/提醒/犯困/听歌/打字/截图/接通电源/拔掉电源/电量低时才显示（青筋默认警告时、脸红默认摸头时、雪花默认常开）。本页开关管全局启用，关掉后对应特效不播、打开恢复，选区触发配置不丢。默认流泪只在勾选「连戳哭泣」的动作上、于角色助手「特效」页以「泪珠」选区出现（触发=哭时），可改位置/触发/关掉，其他动作没有；为连戳警告或哭配了自定义特效后，默认流泪不再叠加。</li>
+          <li><b>特效触发</b>：角色助手「特效」页每个特效可选常开一直显示，或摸头/戳头/连戳警告/哭/点击/落地/拖拽/提醒/犯困/听歌/打字/截图/接通电源/拔掉电源/电量低/双击Ctrl找我时才显示（青筋默认警告时、脸红默认摸头时、雪花默认常开）。本页开关管全局启用，关掉后对应特效不播、打开恢复，选区触发配置不丢。默认流泪只在勾选「连戳哭泣」的动作上、于角色助手「特效」页以「泪珠」选区出现（触发=哭时），可改位置/触发/关掉，其他动作没有；为连戳警告或哭配了自定义特效后，默认流泪不再叠加。</li>
         </ul>`,
           footHtml: '<button type="button" class="btn primary" id="ia-guide-ok" autofocus>知道了</button>',
           onMount(dlg) {
@@ -309,6 +312,7 @@ export function renderInteract() {
       bindHold('shot-hold', 'shot_hold', 3);
       bindHold('power-hold', 'power_hold', 4);
       bindHold('lowbatt-pct', 'lowbatt_pct', 20);
+      bindHold('findme-gap', 'findme_gap_ms', 400);
       const spSave = scope.querySelector('#sign-phrases-save');
       const spReset = scope.querySelector('#sign-phrases-reset');
       const spText = scope.querySelector('#sign-phrases-text');

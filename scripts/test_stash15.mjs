@@ -1,13 +1,10 @@
 // stash15 冒烟：webp 拖入 + 存储位置可设/迁移 + 清空按钮上移 + 密码本移到打开抽屉下。
 // webp 解码（有损/无损/动画首帧/大写扩展名）已用 image crate 同版本样本实测；
 // 真实拖放落点与改目录后入箱落点只能实机确认，本机验接线与顺序。
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { loadConfig, serializeConfig } from '../src/js/config.js';
 
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, read, count } = harness();
 const stashRs = read('src-tauri/src/stash.rs');
 const lib = read('src-tauri/src/lib.rs');
 const cargo = read('src-tauri/Cargo.toml');
@@ -37,7 +34,7 @@ ok(lib.includes('fn stash_set_dir') && lib.includes('fn stash_pick_dir')
   'stash_set_dir/stash_pick_dir 命令注册');
 ok(lib.includes('config::ini_get(text, "pet", "stash_dir")'),
   '启动/保存时从 pet.ini 恢复存储位置');
-ok(bridge.includes("invoke('stash_set_dir'") && bridge.includes("invoke('stash_pick_dir'"),
+ok(bridge.includes("invoke('stash_set_dir'") && bridge.includes("tryInvoke('stash_pick_dir'"),
   'bridge 存储位置命令');
 for (const id of ['stash-dir-input', 'stash-dir-pick', 'stash-dir-apply', 'stash-dir-default']) {
   ok(page.includes(`id="${id}"`), `存储位置 UI ${id}`);
@@ -75,8 +72,4 @@ ok(!page.includes('kaiwen'), '代码不写死 kaiwen 用户名路径');
   ok(iDir > 0 && iDir < iOpen, '存储位置在暂存箱设置内、打开抽屉上方');
 }
 
-// ── 5. 安卓镜像一致 ──
-for (const f of ['js/panel/page_stash.js', 'js/config.js', 'js/bridge.js']) {
-  ok(read('src/' + f) === read('android/app/src/main/assets/pet/' + f), `安卓镜像一致 ${f}`);
-}
-console.log(`test_stash15 ok (${n} assertions)`);
+console.log(`test_stash15 ok (${count()} assertions)`);

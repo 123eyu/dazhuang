@@ -7,8 +7,9 @@ import { fallbackMonitor, updateLayoutMeta, monitorAt, currentScale, hasMonitorO
 import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow, moveWindow, onSeat, applySeat, onHover } from './seat.js';
 import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag, ringItems } from './ring.js';
 import { exitPeek, maybeSnapEdge, updatePeek, onFolderNew, onSummon, updateCollide, onPointerDown, onPointerMove, pollDragCursor, onPointerUp, onPointerCancel, abortDrag, cancelHold, watchViewport, updatePhysics } from './physics.js';
-import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind, onShotReact, onPowerState, updateReact } from './reactions.js';
+import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind, onShotReact, onPowerState, onCtrlTap, updateReact } from './reactions.js';
 import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg, isInteractPausingSwitch } from './interact.js';
+import { hardStateBusy } from './react_common.js';
 import { applyReminderOps } from '../shared/save_merge.js';
 import { pickDistinct } from '../shared/inst_dedup.js';
 import { applyInstCollidePatch } from '../shared/inst_collide.js';
@@ -75,7 +76,8 @@ let _hoverInfoRect = null, _hoverInfoPollAt = 0, _hoverInfoClicked = false;
 function updateHoverInfo(t) {
   if (!IS_MAIN || !bridge.isDesktop() || !S.cfg) return;
   const enabled = bridge.info && bridge.info.platform === 'windows' && S.cfg.pet.hover_info !== 0;
-  const blocked = !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys);
+  const hoverBlocked = () => !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys);
+  const blocked = hoverBlocked();
   if (!enabled || blocked || _hoverInfoClicked || (!S.hoverInside && !_hoverInfo.open)) {
     const act = stepHoverInfo(_hoverInfo, { t, inside: !!S.hoverInside, x: 0, y: 0, enabled, blocked, clicked: _hoverInfoClicked, overInfo: false, threshold: S.cfg.pet.hover_info_secs });
     _hoverInfoClicked = false;
@@ -90,7 +92,7 @@ function updateHoverInfo(t) {
     const overInfo = !!(r && cur[0] >= r.x && cur[0] <= r.x + r.w && cur[1] >= r.y && cur[1] <= r.y + r.h);
     const act = stepHoverInfo(_hoverInfo, {
       t: now(), inside: !!S.hoverInside, x: cur[0], y: cur[1], enabled: true,
-      blocked: !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys),
+      blocked: hoverBlocked(), // 异步回调时重判，不用进入时的旧值
       clicked: false, overInfo, threshold: S.cfg.pet.hover_info_secs,
     });
     if (act === 'open') {
@@ -1010,9 +1012,11 @@ export function bindEvents() {
   // 截图/电源互动：Rust 统一发事件（快捷键/立即截图/圆环入口都走 start_shot）
   bridge.on('shot-react', p => { if (IS_MAIN) onShotReact(p); });
   bridge.on('power-state', p => { if (IS_MAIN) onPowerState(p); });
+  bridge.on('ctrl-tap', p => { if (IS_MAIN) onCtrlTap(p); });
   bridge.on('stash-hotkey', () => {
     if (IS_MAIN && S.cfg && stashEntryAction('hotkey', S.cfg.pet) === 'open-stash') {
-      bridge.stashToggleDrawer(stashAnchorRect());
+      // 快捷键调用：抽屉出现在光标附近（stash33）；其他入口贴可见像素
+      bridge.stashToggleDrawer(stashAnchorRect(), 'hotkey');
     }
   });
   bridge.on('stash-changed', p => {
@@ -1033,13 +1037,13 @@ export function bindEvents() {
   bridge.on('window-sync', p => {
     if (!p) return;
     if (p.label && p.label !== LABEL) return;
-    if (p.scale && !S.reloading && !S.dragging && !S.phys && !S.slide && !S.peek && !S.show && !S.ring) {
+    const syncIdle = !S.reloading && !S.dragging && !S.phys && !S.slide && !S.peek && !S.show && !S.ring;
+    if (p.scale && syncIdle) {
       S.coordScale = p.scale;
       engine.setWinScale(p.scale);
       S.maskForce = true;
     }
-    if (!S.reloading && !S.dragging && !S.slide && !S.phys && !S.peek && !S.show && !S.ring
-      && !isRectBusy()
+    if (syncIdle && !isRectBusy()
       && Number.isFinite(p.x) && Number.isFinite(p.y)) {
       S.x = Math.round(p.x);
       S.y = Math.round(p.y);
@@ -1685,8 +1689,7 @@ export function tickInner(tIn) {
   } else if (engine.forceLoop) {
     engine.forceLoop = false;
   }
-  const busy = S.reloading || engine.blend || S.dragging || S.phys || S.remind || S.show || !!S.hoverPreview
-    || (S.previewUntil && t < S.previewUntil);
+  const busy = hardStateBusy({ includeBlend: true, t });
   const typingAct = engine.resolveBinding('typing');
   const hoverAct = engine.resolveBinding('hover');
   const musicAct = engine.resolveBinding('music');
@@ -1843,7 +1846,7 @@ export function tickInner(tIn) {
     }) : null;
     // 头部按压互动进行中取消圆环计时，避免与按压冲突
     if (_headHold === 'press') {
-      cancelHold();
+      cancelHold('head-press');
     } else {
       // 互动关长按脑袋与身体一致出圆环（stash10 纠正 stash7 直开设置）；安卓不变
       const el = t - S.holdStartAt;
@@ -1855,14 +1858,16 @@ export function tickInner(tIn) {
         S._ringTried = true;
         bridge.cursorPos().then(cur => {
           if (cur && S.holdStartAt && !S.ring && S.dragging) openRing(cur[0], cur[1]);
-        }).catch(() => {});
+          // cursorPos 偶发空返回不能把本次长按判死（stash25）：仍按住就下一 tick 重试
+          else if (!cur && S.holdStartAt && S.dragging) S._ringTried = false;
+        }).catch(() => { if (S.holdStartAt && S.dragging) S._ringTried = false; });
       }
       // 安卓端：按住身体约 0.8 秒（开启「长按面板」时）打开设置面板；头部按下优先给按压互动
       if (bridge.isAndroid() && S.cfg && S.cfg.pet && S.cfg.pet.right_click
         && el >= ANDROID_HOLD_OPEN_DUR && !(S.dragGrab && S.dragGrab.moved)
         && !interactHeadPress()) {
         const grab = S.dragGrab;
-        cancelHold();
+        cancelHold('android-panel');
         if (grab && !grab.moved && Number.isFinite(grab.startX) && Number.isFinite(grab.startY)) {
           moveWindow(grab.startX, grab.startY);
         }

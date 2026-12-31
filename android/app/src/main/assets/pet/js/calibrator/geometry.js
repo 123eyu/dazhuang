@@ -1,7 +1,7 @@
 // 角色助手：OBB 旋转框几何计算、命中测试与微动/眼眶覆盖层绘制
 import { EYE_FIXED, EYE_FIXED_BY_SKIN, MICRO_MOTION, MICRO_MOTION_BY_SKIN } from '../config.js';
 import { normDeg } from '../shared/math.js';
-import { ALL_MICRO_MODES, MICRO_DEFORM_MODES, MICRO_MODE_LABELS, defaultFxTrigger, drawMicroFxRegion, isFxTrigger, isMicroFxMode, isMicroOverlayFxMode, isMicroScratchMode, isMicroTriggeredFxMode, resolveFxTrigger, withDefaultTearsRegion, isUneditedDefaultTearsRegion, withDefaultBoardRegion } from '../shared/micro_fx.js';
+import { ALL_MICRO_MODES, MICRO_DEFORM_MODES, MICRO_MODE_LABELS, defaultFxTrigger, drawMicroFxRegion, isFxTrigger, isMicroFxMode, isMicroOverlayFxMode, isMicroScratchMode, isMicroTriggeredFxMode, resolveFxTrigger, withDefaultTearsRegion, isDefaultTearsCompatCfg, withDefaultBoardRegion } from '../shared/micro_fx.js';
 import { MAX_EYE_GROUPS, eyeBoxGroup, resolveBlinkGroupTiming } from '../eyes.js';
 import { CS, clamp, isBuiltinDazhuang, isFirstVariant, isLegacySharedEdit, legacySharedApplies, variantOverride , $ } from './state.js';
 import { markDirtyAndScheduleAutoSave, updateExportBox } from './history.js';
@@ -86,8 +86,8 @@ export function isRemindBoardBoundAction(actId = CS.curActId) {
 export function microRegionsOf(cfg, actId = CS.curActId) {
   const cryBound = isCryBoundAction(actId);
   // 非 cry 动作 regions 已空但顶层 compat 字段残留默认泪珠时不按单框复活
-  if (!cryBound && cfg && typeof cfg === 'object' && Array.isArray(cfg.regions)
-    && !cfg.regions.length && isUneditedDefaultTearsRegion({ ...cfg, defaultFx: true })) return [];
+  if (!cryBound && cfg && Array.isArray(cfg.regions) && !cfg.regions.length
+    && isDefaultTearsCompatCfg(cfg)) return [];
   const regs = withDefaultTearsRegion(microRegionsOfRaw(cfg), cryBound);
   // 提醒举牌绑定动作无 board 选区时补虚拟提醒牌，助手预览常显例牌可调位置
   return withDefaultBoardRegion(regs, isRemindBoardBoundAction(actId),

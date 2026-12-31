@@ -1,9 +1,8 @@
 // 飞向鼠标的投掷道具（袜子或自定义道具）：独立小窗沿抛物线飞行，命中后夸张星爆特效
 import { SKIN_DIRS, DEFAULT_SKIN } from './config.js';
 import { loadMediaFrames } from './anim_decoder.js';
+import { bridge } from './bridge.js';
 
-const TAURI = window.__TAURI__;
-const invoke = (cmd, args = {}) => TAURI.core.invoke(cmd, args);
 
 const BOX = 180; // 命中特效大窗:星爆/冲击波/弹字需足够画布(与 Rust SOCK_BOX、tauri.conf 同步)
 const SOCK_FLY_DUR = 0.5;
@@ -49,15 +48,15 @@ function sockMove(cx, cy, force = false) {
   if (!force && t - lastMoveAt < 16
     && Math.abs(cx - lastMoveX) < 0.5 && Math.abs(cy - lastMoveY) < 0.5) return;
   lastMoveAt = t; lastMoveX = cx; lastMoveY = cy;
-  invoke('sock_move', { cx, cy, gen: curGen }).catch(() => {});
+  bridge.sockWindowMove(cx, cy, curGen);
 }
 function sockHide() {
-  invoke('sock_hide', { gen: curGen }).catch(() => {});
+  bridge.sockWindowHide(curGen);
 }
 
-invoke('debug_log', { msg: 'sock boot ' + (TAURI ? 'tauri' : 'no-tauri') }).catch(() => {});
+bridge.debugLog('sock boot ' + (bridge.isDesktop() ? 'tauri' : 'no-tauri'));
 window.addEventListener('error', e => {
-  invoke('debug_log', { msg: 'sock ERROR ' + e.message + ' @' + e.lineno }).catch(() => {});
+  bridge.debugLog('sock ERROR ' + e.message + ' @' + e.lineno);
 });
 
 async function getSpriteFrames(skin, spriteUrl) {
@@ -318,21 +317,19 @@ async function onPreload(p) {
 }
 
 async function boot() {
-  if (TAURI && TAURI.event) {
-    // 先等事件监听全部就绪，再 take_pending，消除“刚注册完前投递被吞”竞态
-    await TAURI.event.listen('sock-fly', e => onFly(e.payload || {}))
-      .catch(e => invoke('debug_log', { msg: 'sock listen fail ' + e }).catch(() => {}));
-    await TAURI.event.listen('sock-preload', e => onPreload(e.payload || {})).catch(() => {});
-    await TAURI.event.listen('window-sync', setupCanvas).catch(() => {});
-  }
-  if (TAURI && TAURI.core) {
+  // 先等事件监听全部就绪，再 take_pending，消除“刚注册完前投递被吞”竞态
+  await bridge.onReady('sock-fly', p => onFly(p || {}))
+    .catch(e => bridge.debugLog('sock listen fail ' + e));
+  await bridge.onReady('sock-preload', p => onPreload(p || {})).catch(() => {});
+  await bridge.onReady('window-sync', setupCanvas).catch(() => {});
+  if (bridge.isDesktop()) {
     try {
-      const p = await invoke('sock_take_pending');
+      const p = await bridge.sockTakePending();
       if (p) {
         await onFly(p);
         return;
       }
-      const pre = await invoke('sock_take_preload');
+      const pre = await bridge.sockTakePreload();
       if (pre) await onPreload(pre);
     } catch (_) {}
   }

@@ -131,13 +131,7 @@ export function pushWindowRect(x, y, w, h) {
   return rectPromise;
 }
 
-export function log(msg) {
-  try {
-    if (window.__TAURI__ && window.__TAURI__.core) {
-      window.__TAURI__.core.invoke('debug_log', { msg: String(msg) });
-    }
-  } catch (e) { /* 忽略 */ }
-}
+export function log(msg) { bridge.debugLog(msg); }
 
 window.addEventListener('error', e => log('ERROR ' + e.message + ' @' + e.filename + ':' + e.lineno));
 window.addEventListener('unhandledrejection', e => {

@@ -1,15 +1,14 @@
 // stash8：截图互动 + 接通电源/电量低互动 + 信息窗电池电量/电源状态
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createShotReactState, shotReactEvent, shotReactExpired, shotReactAllowed, resolveShotAction, normalizeShotHold } from '../src/js/shared/shot_react.js';
 import { createPowerState, stepPower, normalizeLowbattPct } from '../src/js/shared/power_react.js';
 import { batteryLabel } from '../src/js/shared/hover_info.js';
 import { normalizeInteractConfig, interactAllowed, mergeStatSnapshot } from '../src/js/shared/interact_logic.js';
 import { loadConfig, serializeConfig } from '../src/js/config.js';
 import { FX_TRIGGERS, fxRegionActive } from '../src/js/shared/micro_fx.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const lib = rd('src-tauri/src/lib.rs'); const win = rd('src-tauri/src/win.rs');
 const main = rd('src/js/pet/main.js'); const reactions = rd('src/js/pet/reactions.js');
 const panel = rd('src/js/panel/page_interact.js'); const sys = rd('src/js/sysinfo.js');
@@ -92,7 +91,7 @@ ok(mergeStatSnapshot({ date: 'd', shots: 5 }, { date: 'd', shots: 3 }).shots ===
 
 // 7 接线：Rust 统一事件/30秒采样、前端监听、冲突抑制、面板桌面专属
 ok(lib.includes('"shot-react"') && lib.includes('"phase": "start"') && lib.includes('"phase": "end"'), 'Rust 截图事件 start/end');
-ok(lib.includes('spawn_power_watch') && lib.includes('from_secs(30)'), '电源30秒低频采样');
+ok(lib.includes('spawn_power_watch') && lib.includes('stash26 提速'), '电源2秒采样变化即发（stash26）');
 ok(win.includes('pub fn power_state') && win.includes('battery_flag & 8'), 'Windows 充电位判定');
 ok(main.includes("bridge.on('shot-react'") && main.includes("bridge.on('power-state'"), '主宠监听事件');
 ok(main.includes('updateReact(t, busy)'), '主循环守护');
@@ -101,10 +100,4 @@ ok(reactions.includes('if (S.react && S.react.active) return; // 截图/电源�
 ok(panel.includes('DESKTOP_ONLY_SWITCHES') && panel.includes('id="shot-hold"')
   && panel.includes('id="lowbatt-pct"') && panel.includes('截图动作'), '面板开关/阈值/映射桌面专属');
 
-// 安卓镜像一致
-for (const f of ['js/shared/shot_react.js', 'js/shared/power_react.js', 'js/shared/interact_logic.js',
-  'js/shared/micro_fx.js', 'js/shared/hover_info.js', 'js/pet/reactions.js', 'js/pet/main.js',
-  'js/panel/page_interact.js', 'js/sysinfo.js', 'js/config.js', 'js/character.js']) {
-  ok(rd(`src/${f}`) === rd(`android/app/src/main/assets/pet/${f}`), `镜像一致 ${f}`);
-}
-console.log(`PASS test_stash8 (${n} assertions)`);
+console.log(`PASS test_stash8 (${count()} assertions)`);

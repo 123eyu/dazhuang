@@ -154,11 +154,11 @@ export function hoverStrokePet(stats, cfg = INTERACT) {
 }
 
 // ---------- 台词与互动配置（interact.2） ----------
-export const INTERACT_LINE_CATS = ['poke', 'press', 'angry', 'cry', 'body', 'pet', 'shot', 'power', 'unplug', 'lowbatt'];
+export const INTERACT_LINE_CATS = ['poke', 'press', 'angry', 'cry', 'body', 'pet', 'shot', 'power', 'unplug', 'lowbatt', 'findme'];
 export const INTERACT_LINE_LABELS = {
   poke: '戳头', press: '按压头部', angry: '连戳警告',
   cry: '连戳哭泣', body: '戳身体', pet: '摸头', shot: '截图',
-  power: '接通电源', unplug: '拔掉电源', lowbatt: '电量低',
+  power: '接通电源', unplug: '拔掉电源', lowbatt: '电量低', findme: '双击Ctrl找我',
 };
 export const DEFAULT_INTERACT_LINES = {
   poke: ['干嘛。', '别戳啦。', '嗯？有事？'],
@@ -170,7 +170,8 @@ export const DEFAULT_INTERACT_LINES = {
   shot: ['咔嚓！', '拍好了吗？'], // 截图结束关窗后弹（编辑期间桌宠被截图层盖住）
   power: ['充上电啦！', '电量回血中~'],
   unplug: ['拔掉电源了，省着点用哦'],
-  lowbatt: ['电量低啦，快给我充电…', '要没电了…'], 
+  lowbatt: ['电量低啦，快给我充电…', '要没电了…'],
+  findme: ['我在这儿,我在这儿', '在这儿呢,别找啦!'],
 };
 export const INTERACT_LINE_MAX_LEN = 60;
 export const INTERACT_LINE_MAX_COUNT = 20;
@@ -237,9 +238,9 @@ export function effectiveInteractLines(userLines, charLines) {
   return out;
 }
 
-export const INTERACT_SWITCHES = ['enabled', 'poke', 'press', 'pet', 'shot', 'power', 'unplug', 'lowbatt', 'escalate', 'bubble', 'particles',
+export const INTERACT_SWITCHES = ['enabled', 'poke', 'press', 'pet', 'shot', 'power', 'unplug', 'lowbatt', 'findme', 'escalate', 'bubble', 'particles',
   'fxEmotion', 'fxAmbient', 'fxFeedback'];
-export const INTERACT_ACTION_SLOTS = ['poke', 'pet', 'press', 'angry', 'cry', 'shot', 'power', 'lowbatt'];
+export const INTERACT_ACTION_SLOTS = ['poke', 'pet', 'press', 'angry', 'cry', 'shot', 'power', 'lowbatt', 'findme'];
 
 const clampNum = (v, lo, hi, dflt) => {
   const n = Number(v);
@@ -291,6 +292,7 @@ export function interactAllowed(cfg, kind, flags = {}) {
   if (kind === 'power' && !c.power) return false;
   if (kind === 'unplug' && !c.unplug) return false;
   if (kind === 'lowbatt' && !c.lowbatt) return false;
+  if (kind === 'findme' && !c.findme) return false;
   if (!flags.isMain) return false;
   if (!flags.ready || flags.hidden || flags.autoHidden) return false;
   if (flags.remind || flags.show || flags.peek || flags.phys || flags.ring || flags.hoverPreview) return false;
@@ -365,7 +367,7 @@ export function mergeStatSnapshot(cur, next) {
     return { ...c, ...n, total: Math.max(num(c.total), num(n.total)) };
   }
   const out = { ...c, ...n };
-  for (const k of ['secs', 'keys', 'touch', 'poke', 'pet', 'press', 'cry', 'shots', 'power', 'lowbatt', 'total']) {
+  for (const k of ['secs', 'keys', 'touch', 'poke', 'pet', 'press', 'cry', 'shots', 'power', 'lowbatt', 'findme', 'total']) {
     out[k] = Math.max(num(c[k]), num(n[k]));
   }
   if (!out.date) out.date = c.date || '';

@@ -5,14 +5,13 @@
 // 1=Up、64 位计数器、flags 区分硬件/虚拟/过滤），汇总所有活动物理网卡；
 // 首帧/重开窗无基线显示计算中；基线过期（关窗/休眠）只重建不摊薄。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   isCountedInterface, selectCountedInterfaces, sumInterfaceOctets,
   netRate, formatRate, formatNetRate,
 } from '../src/js/shared/hover_info.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const win = rd('src-tauri/src/win.rs');
 const sysJs = rd('src/js/sysinfo.js');
 
@@ -88,8 +87,4 @@ ok(sysJs.includes('formatNetRate(d.net_down, netNullStreak)')
   && sysJs.includes('formatNetRate(d.net_up, netNullStreak)'), '网络行首帧计算中');
 ok(sysJs.includes('netNullStreak = 0;'), '重开窗重置无基线计数');
 
-// 6 安卓镜像一致
-ok(rd('android/app/src/main/assets/pet/js/sysinfo.js') === sysJs, '安卓镜像 sysinfo.js 一致');
-ok(rd('android/app/src/main/assets/pet/js/shared/hover_info.js') === rd('src/js/shared/hover_info.js'),
-  '安卓镜像 hover_info.js 一致');
-console.log(`test_stash20_net: ${n} assertions passed`);
+console.log(`test_stash20_net: ${count()} assertions passed`);

@@ -1,9 +1,8 @@
 // stash4：面板四块挪位（各恰好一次、在目标页、旧页无残留）+ 截图钉图生命周期
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const cnt = (s, re) => (s.match(re) || []).length;
 const setup = rd('src/js/panel/page_setup.js');
 const interact = rd('src/js/panel/page_interact.js');
@@ -57,4 +56,4 @@ ok(rd('src/pin.html').includes('data-tauri-drag-region'), '钉图可拖动');
 const cap = JSON.parse(rd('src-tauri/capabilities/auxiliary.json'));
 ok(cap.windows.includes('pin-*'), '钉图窗 capability');
 ok(shotJs.includes('stashShot(out); // 入暂存一条'), '钉图入暂存去重一条');
-console.log(`test_stash4: ${n} assertions passed`);
+console.log(`test_stash4: ${count()} assertions passed`);

@@ -6,6 +6,8 @@ import { layoutNow, moveWindow } from './seat.js';
 import { clearDragRaf, cancelHold } from './physics.js';
 import { pickUserLoopAction, stashAnchorRect } from './main.js';
 import { ringCommandLabel, normalizeRingCommand } from '../shared/ring_command.js';
+import { devOverlayOn } from '../shared/dev_overlay.js';
+import { ringSectorAt } from '../shared/ring_hold.js';
 
 // ---------- 圆环快捷菜单 ----------
 const RING_R = 112;
@@ -49,6 +51,7 @@ export async function openRing(cx, cy) {
     }
     // 展开期间已经松手（或长按被取消）：直接收起，不触发任何扇区
     if (!S.holdStartAt || !(await bridge.lbuttonDown())) {
+      if (devOverlayOn(S.cfg && S.cfg.pet)) log('ring-diag: openRing released-during-open');
       bridge.fxHide();
       return false;
     }
@@ -63,7 +66,11 @@ export async function openRing(cx, cy) {
     S.ring = { cx: rcx, cy: rcy, items: ringItems(), active: -1, id: 'ring' + Date.now(), r };
     S.ring.active = ringHit(cx, cy);
     sendRing();
-    cancelHold(); // 圆环已出现，3 秒长按开面板不再计时
+    if (devOverlayOn(S.cfg && S.cfg.pet)) {
+      log('ring-diag: openRing ok cx=' + Math.round(rcx) + ' cy=' + Math.round(rcy)
+        + ' r=' + Math.round(r) + ' items=' + S.ring.items.length);
+    }
+    cancelHold('ring-open'); // 圆环已出现，3 秒长按开面板不再计时
     return true;
   } finally {
     S.ringOpening = false;
@@ -89,17 +96,7 @@ export function closeRing() {
 
 export function ringHit(x, y) {
   if (!S.ring) return -1;
-  const dx = x - S.ring.cx;
-  const dy = y - S.ring.cy;
-  const d = Math.hypot(dx, dy);
-  const R = S.ring.r || RING_R;
-  if (d < R * 0.44) return -2;
-  if (d > R * 1.3) return -1;
-  const n = S.ring.items.length;
-  if (!n) return -1;
-  let a = Math.atan2(dy, dx) + Math.PI / 2;
-  if (a < 0) a += Math.PI * 2;
-  return Math.min(n - 1, Math.floor((a / (Math.PI * 2)) * n));
+  return ringSectorAt(S.ring.cx, S.ring.cy, S.ring.r || RING_R, S.ring.items.length, x, y);
 }
 
 export function updateRingCursor(x, y) {

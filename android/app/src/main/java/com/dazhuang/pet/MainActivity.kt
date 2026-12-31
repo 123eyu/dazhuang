@@ -16,10 +16,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -31,7 +28,6 @@ import android.widget.TextView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.RoundedBitmapDrawableFactory
-import androidx.webkit.WebViewAssetLoader
 
 /**
  * APP 首页：底部「首页 / 设置」两个标签页，微信式切换。
@@ -244,16 +240,7 @@ class MainActivity : Activity() {
     /** 懒加载设置页 WebView（与 PanelActivity 加载同一份 panel.html） */
     private fun ensureWeb() {
         if (web != null) return
-        val w = WebView(this).apply {
-            setBackgroundColor(cBg)
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = true
-                mediaPlaybackRequiresUserGesture = false
-                builtInZoomControls = false
-            }
-        }
+        val w = WebView(this).apply { configurePetWebView(cBg) }
         val bridge = PetBridge(
             this,
             w,
@@ -278,25 +265,7 @@ class MainActivity : Activity() {
         )
         bridgeRef = bridge
         w.addJavascriptInterface(bridge, "PetBridge")
-        val loader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/petchar/", WebViewAssetLoader.InternalStoragePathHandler(this, CharacterStore.charactersDir(this)))
-            .build()
-        w.webViewClient = object : WebViewClient() {
-            // 带 PetBridge 的 WebView 只允许停留在本地 assets 页，
-            // 页面内外部链接不得在桥内导航到远程页
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: WebResourceRequest
-            ): Boolean = request.url.host != "appassets.androidplatform.net"
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest
-            ): WebResourceResponse? {
-                return loader.shouldInterceptRequest(request.url)
-            }
-        }
+        w.webViewClient = petAssetWebViewClient(this)
         contentHost.addView(w, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         w.loadUrl("https://appassets.androidplatform.net/assets/pet/panel.html?page=look")
@@ -337,7 +306,6 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        PetOverlayService.onPanelOpen(false)
         bridgeRef = null
         val w = web
         web = null
@@ -576,83 +544,6 @@ class MainActivity : Activity() {
         }
         prefs.edit().putString("ini", next).commit()
         PetOverlayService.requestReload(this)
-    }
-
-    private fun iniRemove(text: String, section: String, key: String): String {
-        val out = mutableListOf<String>()
-        var cur = ""
-        for (raw in text.split("\n")) {
-            val line = raw.trim()
-            if (line.startsWith("[") && line.endsWith("]")) {
-                cur = line.substring(1, line.length - 1).trim()
-                out.add(raw)
-                continue
-            }
-            if (cur == section && line.isNotEmpty() && !line.startsWith(";") && !line.startsWith("#")) {
-                val j = line.indexOf('=')
-                if (j > 0 && line.substring(0, j).trim() == key) continue
-            }
-            out.add(raw)
-        }
-        return out.joinToString("\n")
-    }
-
-    private fun iniGet(text: String, section: String, key: String): String? {
-        var cur = ""
-        for (raw in text.split("\n")) {
-            val line = raw.trim()
-            if (line.isEmpty() || line.startsWith(";") || line.startsWith("#")) continue
-            if (line.startsWith("[") && line.endsWith("]")) {
-                cur = line.substring(1, line.length - 1).trim()
-                continue
-            }
-            if (cur != section) continue
-            val i = line.indexOf('=')
-            if (i > 0 && line.substring(0, i).trim() == key) {
-                return line.substring(i + 1).trim()
-            }
-        }
-        return null
-    }
-
-    private fun iniSet(text: String, section: String, key: String, value: String): String {
-        val lines = text.split("\n").toMutableList()
-        var cur = ""
-        var sectionAt = -1
-        var lastAt = -1
-        var keyAt = -1
-        for ((i, raw) in lines.withIndex()) {
-            val line = raw.trim()
-            if (line.isEmpty() || line.startsWith(";") || line.startsWith("#")) continue
-            if (line.startsWith("[") && line.endsWith("]")) {
-                cur = line.substring(1, line.length - 1).trim()
-                if (cur == section) {
-                    sectionAt = i
-                    lastAt = i
-                }
-                continue
-            }
-            if (cur == section) {
-                lastAt = i
-                val j = line.indexOf('=')
-                if (j > 0 && line.substring(0, j).trim() == key) keyAt = i
-            }
-        }
-        val newLine = "$key = $value"
-        when {
-            keyAt >= 0 -> lines[keyAt] = newLine
-            sectionAt >= 0 -> {
-                // 插在本节最后一行之后，保持配置项紧跟所属分区
-                val at = if (lastAt >= 0) lastAt + 1 else sectionAt + 1
-                lines.add(at, newLine)
-            }
-            else -> {
-                if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
-                lines.add("[$section]")
-                lines.add(newLine)
-            }
-        }
-        return lines.joinToString("\n")
     }
 
     companion object {

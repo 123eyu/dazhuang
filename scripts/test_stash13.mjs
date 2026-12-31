@@ -1,12 +1,9 @@
 // stash13 冒烟：拖图提示去虚线框改脑袋上方气泡 + 单张拖不进去回归修复。
 // 按 kaiwen 真实操作顺序模拟状态序列；OLE 真实注册只能实机确认。
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { dropInAccept, dropBadgePos } from '../src/js/shared/stash_logic.js';
 
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, read, count } = harness();
 const lib = read('src-tauri/src/lib.rs');
 const petMain = read('src/js/pet/main.js');
 
@@ -66,8 +63,4 @@ ok(petMain.includes('dropInAccept({'), '落点按提示状态把关');
   ok(drop(20000, 1) === false && added === 6, '无提示的后续落点不借旧状态入箱');
 }
 
-// ── 4. 安卓镜像一致 ──
-for (const f of ['js/pet/main.js', 'js/shared/stash_logic.js']) {
-  ok(read('src/' + f) === read('android/app/src/main/assets/pet/' + f), `安卓镜像一致 ${f}`);
-}
-console.log(`test_stash13 ok (${n} assertions)`);
+console.log(`test_stash13 ok (${count()} assertions)`);

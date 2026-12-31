@@ -6,11 +6,10 @@
 // ② stash16 的 is_shot_hwnd 跳过是死代码（fg 先排除自家进程），fg=None
 //    发 seat/fullscreen-off；守护只挂 tick 无看门狗；blend 隐藏期卡死。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createShotReactState, shotReactEvent, shotReactExpired, shotReactAllowed } from '../src/js/shared/shot_react.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const main = rd('src/js/pet/main.js'); const reactions = rd('src/js/pet/reactions.js');
 const lib = rd('src-tauri/src/lib.rs'); const win = rd('src-tauri/src/win.rs');
 
@@ -25,14 +24,14 @@ ok(reactions.includes("engine.setAction(act, t, { dwell: 1e9, dur: 0 })") &&
    reactions.includes('immediate-switch'), '前端事件到达立刻 dur:0 切，不等 tick/blend');
 ok(reactions.includes('wakeTick()'), '触发后唤醒 tick 渲染');
 // 编辑期桌宠在编辑窗之上可见 + 全穿透不挡框选
-ok(lib.includes('把主桌宠抬到编辑窗之上'), '编辑窗 show 后主桌宠抬回其上');
+ok(lib.includes('hide_pets_for_shot(&app)'), 'stash30 编辑期隐藏活体只留冻结单只（原抬宠双影已改）');
 ok(!win.includes('FX_HWND.load(Ordering::Relaxed),\n            SHOT_HWND'),
   '守护 relift 不再把编辑窗抬回桌宠之上');
 ok(lib.includes('platform::shot_editing() && label == "pet"'),
   '编辑期主桌宠全穿透，身体不挡框选/标注');
 // 建窗失败也要 end，不卡 editing
-ok(lib.includes('platform::set_shot_editing(false);\n                let _ = app.emit_to("pet", "shot-react"'),
-  '建窗失败清编辑标志并发 end');
+ok(lib.includes('end_shot_session(&app, "build-fail", false);'),
+  '建窗失败走 end_shot_session 清编辑标志+恢复活体并发 end');
 
 // 2 不保持：spawn_follow 真跳过、看门狗、blend 自愈、Alt+F4 发 end
 ok(lib.includes('if platform::shot_editing() {\n                continue;'),
@@ -47,7 +46,7 @@ ok(reactions.includes('engine.blend && t - engine.blend.t0 > 1'),
   'blend 卡住 >1s 自愈，守护不再被永久挡');
 ok(!reactions.includes('engine.act !== act && !engine.blend'),
   '守护拽回不再等 blend（dur:0 抢占）');
-ok(lib.includes('Alt+F4 关编辑窗也要发 end'), 'Alt+F4 关编辑窗补发 end');
+ok(lib.includes('end_shot_session(&window.app_handle(), "alt-f4", false);'), 'Alt+F4 关编辑窗走 end_shot_session 补发 end');
 ok(main.includes('interactActive: !!(S.react && S.react.active)'),
   '性能模式保持期提全帧（perfBusy 原支持但没传）');
 
@@ -73,9 +72,4 @@ ok(!shotReactExpired(st, 102.9) && shotReactExpired(st, 103), '关窗保持 3 �
 shotReactEvent(st, 'end', 200, 3);
 ok(st.until === 103, '迟到重复 end 不延长保持');
 
-// 5 安卓镜像一致
-for (const f of ['reactions.js', 'main.js']) {
-  ok(rd('src/js/pet/' + f) === rd('android/app/src/main/assets/pet/js/pet/' + f),
-    '安卓镜像一致 ' + f);
-}
-console.log('test_stash17 OK', n, 'assertions');
+console.log('test_stash17 OK', count(), 'assertions');

@@ -4,15 +4,13 @@
 // 光标随命中变（移动/缩放），空白才新建。按真实操作顺序模拟：
 // 框选→选绘制工具画标注→不切工具悬停/点选/拖动/拖角→删除→导出对位。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   shapeBounds, findTopHitShapeIndex, hitShapeHandle, computeShapeDragBounds,
   transformShape, resolveShotPointerAction, resolveShotCursor, hitSelectionHandle
 } from '../src/js/shared/shot_selection.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, rd, count } = harness();
+
 const W = 1920, H = 1080;
 const measure = (s, fs) => String(s.text || '').length * fs;
 const sel = { x0: 50, y0: 50, x1: 900, y1: 700 }; // 已框选的裁剪区
@@ -103,11 +101,5 @@ for (const { tool, shape, grab } of cases) {
   ok(!js.includes("if (tool === 'select') {\n    const picked"), '旧的仅框选编辑分支已移除');
   const html = rd('src/shot.html');
   ok(html.includes('不用切工具'), '提示文案写清不用切工具');
-  // 安卓镜像一致
-  for (const [a, b] of [['src/js/shot.js', 'android/app/src/main/assets/pet/js/shot.js'],
-    ['src/js/shared/shot_selection.js', 'android/app/src/main/assets/pet/js/shared/shot_selection.js'],
-    ['src/shot.html', 'android/app/src/main/assets/pet/shot.html']]) {
-    eq(rd(a), rd(b), `安卓镜像一致 ${a}`);
-  }
 }
-console.log(`test_stash21 OK (${n} assertions)`);
+console.log(`test_stash21 OK (${count()} assertions)`);

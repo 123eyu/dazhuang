@@ -5,8 +5,6 @@
 // ③默认流泪：助手虚拟泪珠选区可编辑；自定义 warn/cry 特效覆盖默认粒子。
 // ④泪珠只属于勾选连戳哭泣(cry binding)的动作：其他动作不出现/不实化，
 //   已实化未编辑的默认泪珠清理、真编辑过的保留。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import { computeToolbarPosition } from '../src/js/shared/shot_selection.js';
 import { loadConfig, serializeConfig, normalizeTypingHold } from '../src/js/config.js';
 import {
@@ -14,10 +12,8 @@ import {
   isUneditedDefaultTearsRegion, cleanUneditedDefaultTearsCfg,
 } from '../src/js/shared/micro_fx.js';
 
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
 
 // ---------- ① 工具栏跟随选区下方 ----------
 const bar = { width: 560, height: 42 };
@@ -159,7 +155,7 @@ ok(geometry.includes('bindings.cry === actId'), '助手以 cry binding 判定虚
 ok(geometry.includes('out.defaultFx = true'), '实化标记读入往返保留');
 ok(read('../src/js/calibrator/history.js').includes('cleanUneditedDefaultTearsCfg'), '保存/导出清理非 cry 默认泪珠');
 const engine = read('../src/js/engine/engine.js');
-ok(engine.includes('isUneditedDefaultTearsRegion'), '运行时渲染忽略非 cry 未编辑默认泪珠');
+ok(engine.includes('renderableFxRegions(_mFxCfg, _cryBound)'), '运行时渲染忽略非 cry 未编辑默认泪珠（renderableFxRegions 单源）');
 ok(engine.includes('bindings.cry'), '运行时抑制判定按 cry binding');
 
-console.log(`test_dev77fix3_shot_typing_tears: ${n} assertions passed`);
+console.log(`test_dev77fix3_shot_typing_tears: ${count()} assertions passed`);

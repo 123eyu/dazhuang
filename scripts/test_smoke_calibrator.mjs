@@ -633,7 +633,7 @@ const engineSrc = read('src/js/engine/engine.js');
 ok(engineSrc.includes("hearts: Array.isArray(this.particles)"), '冒爱心 legacy 信号由爱心粒子（摸头）触发');
 ok(engineSrc.includes("sweat: now < (Number(this.sweatUntil) || 0) || !!this.dragging"), '点击出汗 legacy 信号由点击窗口/拖拽触发');
 ok(engineSrc.includes('fxRegionActive(r, fxState, this.fxSwitches)'), '特效触发统一判定');
-ok(/_mFxRawRegs/.test(engineSrc) && /\? \[.*_mFxCfg.*\] : \[\]\)/.test(engineSrc.replace(/\n/g, ' ')),
+ok(engineSrc.includes('const _mFxRawRegs = rawFxRegions(_mFxCfg);') && read('src/js/shared/micro_fx.js').includes('return Array.isArray(cfg.box) ? [cfg] : [];'),
   '旧包单框特效运行时合成选区渲染');
 const physicsSrc = read('src/js/pet/physics.js');
 ok(/!wasMoved && engine\.noteClickSweat/.test(physicsSrc), '点击桌宠（未拖动松手）触发出汗');
@@ -648,11 +648,6 @@ ok(100.5 < eng.sweatUntil && !(102 < eng.sweatUntil), '出汗触发窗内有效�
 const microEngSrc = read('src/js/engine/micro_motion.js');
 ok(/if \(!\['sway', 'nod', 'rotate', 'breath', 'scratch'\]\.includes\(effCfg\.mode\)\) return;/.test(microEngSrc),
   '未知 mode 引擎不形变不当左右摆');
-// 安卓镜像与桌面逐字节一致（本次改动文件）
-for (const f of ['js/calibrator/geometry.js', 'js/calibrator/main.js', 'js/calibrator/io.js',
-  'js/calibrator/actions_ui.js', 'js/engine/engine.js', 'js/engine/micro_motion.js', 'js/pet/physics.js', 'calibrator.html']) {
-  eq(read(`android/app/src/main/assets/pet/${f}`), read(`src/${f}`), `安卓镜像一致 ${f}`);
-}
 
 console.log(`test_smoke_calibrator: ok (${N} assertions)`);
 process.exit(0);

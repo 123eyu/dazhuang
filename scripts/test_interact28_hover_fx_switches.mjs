@@ -1,12 +1,10 @@
 // interact.28：桌面滑过头爱心恢复 + 互动页特效开关合并
-import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { hoverStrokePet, interactAllowed, normalizeInteractConfig, trackStats } from '../src/js/shared/interact_logic.js';
 import { fxRegionActive, fxModeSwitchOn } from '../src/js/shared/micro_fx.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness, root } from './test_harness.mjs';
+const { ok, count } = harness();
 
 // 单次滑过头（无反转）触发摸头
 const slide = trackStats([[0,0],[20,2],[45,4],[70,6],[95,8]]);
@@ -48,4 +46,4 @@ for (const k of ['fxEmotion', 'fxAmbient', 'fxFeedback']) ok(panel.includes(k), 
 const remind = fs.readFileSync(path.join(root, 'src/js/panel/page_remind.js'), 'utf8');
 ok(!remind.includes('常驻标牌'), '常驻标牌已移出提醒页（stash4）');
 ok(panel.indexOf('常驻标牌') > 0 && panel.indexOf('常驻标牌') < panel.indexOf('section-title">台词自定义'), '常驻标牌在互动页台词区以上');
-console.log(`test_interact28_hover_fx_switches: ${n} assertions passed`);
+console.log(`test_interact28_hover_fx_switches: ${count()} assertions passed`);

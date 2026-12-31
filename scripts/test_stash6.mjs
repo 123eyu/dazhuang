@@ -1,13 +1,13 @@
 // stash6 密码本静态断言（加密往返/错密码/改密旧失效由 vault.rs 单元测试实跑验证）
 import fs from 'node:fs';
-import assert from 'node:assert';
 const lib = fs.readFileSync('src-tauri/src/lib.rs', 'utf8');
 const vault = fs.readFileSync('src-tauri/src/vault.rs', 'utf8');
 const stash = fs.readFileSync('src-tauri/src/stash.rs', 'utf8');
 const panel = fs.readFileSync('src/js/panel/page_stash.js', 'utf8');
 const drawer = fs.readFileSync('src/js/stash.js', 'utf8');
 const cfg = fs.readFileSync('src/js/config.js', 'utf8');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, count } = harness();
 
 ok(vault.includes('vault.dat') && !vault.includes('stash_dir'), '独立加密文件不进 stash/');
 ok(vault.includes('600_000') && vault.includes('derive_key') && vault.includes('chacha20'), 'PBKDF2 600k + ChaCha20');
@@ -21,4 +21,4 @@ ok(lib.includes('vault_export') && lib.includes('vault_import') && lib.includes(
 ok(panel.includes('忘记主密码无法找回') && drawer.includes('忘主密码无法找回'), '界面明示无法找回');
 ok(panel.includes('密码本（独立加密区）') && drawer.includes("'vault', '密码'"), '暂存页加密区+抽屉密码页签');
 ok(cfg.includes('vault_lock_mins: 5') && cfg.includes('vault_clip_secs: 20'), '配置键默认值');
-console.log(`test_stash6 ok (${n} assertions)`);
+console.log(`test_stash6 ok (${count()} assertions)`);

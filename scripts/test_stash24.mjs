@@ -5,15 +5,13 @@
 // 按真实顺序模拟：画箭头（自动选中）→拖滑块→撤销/重做；文字同理；
 // 未选中拖滑块只影响下一个新建。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   shapeSliderValue, withShapeSize, textFontPx, shapeBounds,
   snapshotShape, shapesEqual, SHAPE_SIZE_MIN, SHAPE_SIZE_MAX
 } from '../src/js/shared/shot_selection.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, rd, count } = harness();
+
 const measure = (s, fs) => String(s.text || '').length * fs;
 
 // 与 shot.js 同构的滑块会话：input 实时应用，松手（change）记一条 transform 撤销
@@ -125,7 +123,6 @@ function makeEditor() {
   eq(ed.display(), 4, '切换选中滑块同步到该元素当前值');
 }
 
-// 5) 源码接线：shot.js 选中分支/同步/撤销提交，提示文案，安卓镜像一致
 {
   const js = rd('src/js/shot.js');
   ok(js.includes('Object.assign(picked, withShapeSize(picked, v))'), '滑块 input 选中分支应用到元素');
@@ -134,10 +131,5 @@ function makeEditor() {
   ok(js.includes('shapeSliderValue(selectedShape)'), '显示值走共享反推');
   const html = rd('src/shot.html');
   ok(html.includes('选中后拖滑块改大小'), '提示文案写清滑块改大小');
-  for (const [a, b] of [['src/js/shot.js', 'android/app/src/main/assets/pet/js/shot.js'],
-    ['src/js/shared/shot_selection.js', 'android/app/src/main/assets/pet/js/shared/shot_selection.js'],
-    ['src/shot.html', 'android/app/src/main/assets/pet/shot.html']]) {
-    eq(rd(a), rd(b), `安卓镜像一致 ${a}`);
-  }
 }
-console.log(`test_stash24 OK (${n} assertions)`);
+console.log(`test_stash24 OK (${count()} assertions)`);

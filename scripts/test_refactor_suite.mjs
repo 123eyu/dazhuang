@@ -813,6 +813,14 @@ await test('回归测试：120px 最小尺寸保底、多屏接缝防异常吸�
   assert.ok(gradle.includes('namespace = "com.dazhuang.pet"'), 'Android namespace 应保持 com.dazhuang.pet 以兼容 Kotlin 包结构');
   const manifest = fs.readFileSync(path.join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
   assert.ok(manifest.includes('${applicationId}.fileprovider'), 'AndroidManifest FileProvider 必须使用 ${applicationId} 占位符');
+  // stash24 闪退防复发：beta 包名下相对类名会被展开成 com.dazhuang.pet.beta.*，
+  // dex 里不存在该类、点图标即 ClassNotFound。入口三件套必须写全限定名。
+  for (const cls of ['MainActivity', 'PanelActivity', 'PetOverlayService']) {
+    assert.ok(manifest.includes(`android:name="com.dazhuang.pet.${cls}"`),
+      `AndroidManifest ${cls} 必须使用全限定类名 com.dazhuang.pet.${cls}`);
+    assert.ok(!manifest.includes(`android:name=".${cls}"`),
+      `AndroidManifest ${cls} 不得使用相对类名 .${cls}（beta 包名下会展开错）`);
+  }
   const stringsXml = fs.readFileSync(path.join(root, 'android/app/src/main/res/values/strings.xml'), 'utf8');
   assert.ok(stringsXml.includes('大壮 Beta'), 'Android 测试版应用名应区分显示为 大壮 Beta');
   const setupSrc = fs.readFileSync(path.join(root, 'src/js/panel/page_setup.js'), 'utf8');
@@ -1394,8 +1402,11 @@ await test('回归测试：安卓物理防上飞与防卡死、设置实时预�
   // Android pet stays visible while Settings is open + /petchar/ mounted
   assert.ok(!mainKt.includes('PetOverlayService.onPanelOpen(true)') && !panelKt.includes('PetOverlayService.onPanelOpen(true)'),
     'MainActivity 与 PanelActivity 打开设置页时不得隐藏悬浮桌宠');
-  assert.ok(overlayKt.includes('"/petchar/"') && mainKt.includes('"/petchar/"') && panelKt.includes('"/petchar/"'),
-    '安卓端各 WebView 均需挂载 /petchar/ 本地角色资源路径');
+  const sharedKt = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/dazhuang/pet/PetShared.kt'), 'utf8');
+  assert.ok(sharedKt.includes('"/petchar/"') && sharedKt.includes('"/assets/"')
+    && overlayKt.includes('petAssetWebViewClient(this)') && mainKt.includes('petAssetWebViewClient(this)')
+    && panelKt.includes('petAssetWebViewClient(this)'),
+    '安卓端各 WebView 均经共享 petAssetWebViewClient 挂载 /assets/ + /petchar/（stash32）');
 
   // Unified size sync between Home and Settings
   assert.ok(mainKt.includes('iniSet(next, charSec, "size", value)') && mainKt.includes('iniRemove(next, charSec, "scale")'),
@@ -1431,7 +1442,7 @@ await test('回归测试：切换角色/皮肤阻断后台动作与轮询竞态�
   const petGeo = fs.readFileSync(path.join(root, 'src/js/pet/geometry.js'), 'utf8');
   const engJs = fs.readFileSync(path.join(root, 'src/js/engine/engine.js'), 'utf8');
 
-  assert.ok(petMain.includes('const busy = S.reloading || engine.blend'), 'tickInner busy 必须包含 S.reloading，阻断重载期间后台切动作');
+  assert.ok(petMain.includes('const busy = hardStateBusy({ includeBlend: true, t });') && fs.readFileSync(path.join(root, 'src/js/pet/react_common.js'), 'utf8').includes('S.reloading || (includeBlend && engine.blend)'), 'tickInner busy 走 hardStateBusy 单源且含 S.reloading，阻断重载期间后台切动作');
   assert.ok(petMain.includes('if (l && !S.reloading && !S.dragging') && petMain.includes('if (S.ready && !S.reloading && !S.dragging'),
     'getLayout 轮询与失位召回必须跳过 S.reloading 期间，防止位置来回闪动');
   assert.ok(!petMain.includes('engine.squashK = 0;'), '重载清物理态时不得将 squashK 置 0 压扁角色');
@@ -2181,10 +2192,10 @@ await test('Dev.41: isMicro* 全量导入检查、编辑器/运行态一致性�
   const boardMatch = geoSrc.match(/export function isRemindBoardBoundAction\([\s\S]*?\n\}/);
   const rawMatch = geoSrc.match(/function microRegionsOfRaw\(cfg\)\s*\{[\s\S]*?\n\}/);
   assert.ok(fnMatch && cryMatch && boardMatch && rawMatch, '未找到 microRegionsOf');
-  const microRegionsOf = new Function('CS', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'withDefaultBoardRegion',
+  const microRegionsOf = new Function('CS', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isDefaultTearsCompatCfg', 'withDefaultBoardRegion',
     `${cryMatch[0].replace(/^export\s+/, '')}\n${boardMatch[0].replace(/^export\s+/, '')}\n${rawMatch[0]}\nreturn (${fnMatch[0].replace(/^export\s+/, '')})`)(
     { curActId: 'huglegs', curSpec: { bindings: { cry: 'huglegs' } } },
-    fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, fxMod.withDefaultBoardRegion);
+    fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isDefaultTearsCompatCfg, fxMod.withDefaultBoardRegion);
   const parsed = microRegionsOf({
     regions: [
       { mode: 'typingBubbles', alwaysOn: true, amp: 8, period: 1.2, box: [0.1, 0.4, 0.9, 0.6] },
@@ -2227,7 +2238,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
     return m[0].replace(/^export\s+/, '');
   };
   const api = new Function(
-    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isUneditedDefaultTearsRegion', 'withDefaultBoardRegion', 'isBuiltinDazhuang', 'currentFrameKey',
+    'CS', 'variantOverride', 'isMicroTriggeredFxMode', 'isMicroFxMode', 'isFxTrigger', 'withDefaultTearsRegion', 'isDefaultTearsCompatCfg', 'withDefaultBoardRegion', 'isBuiltinDazhuang', 'currentFrameKey',
     'MICRO_MOTION_BY_SKIN', 'MICRO_MOTION', 'legacySharedApplies', 'isLegacySharedEdit',
     [
       extractFn('effectiveMicroMotionCfg'),
@@ -2241,7 +2252,7 @@ test('Dev.42: 微动/特效默认作用于动作所有帧（移除 blink.frameKe
       'return { effectiveMicroMotionCfg, microRegionsOf, isMicroPerFrameMode, setMicroPerFrameMode, ensureEditableMicroCfg };'
     ].join('\n')
   )(
-    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isUneditedDefaultTearsRegion, fxMod.withDefaultBoardRegion, () => false, () => null,
+    mockCS, makeOv, fxMod.isMicroTriggeredFxMode, fxMod.isMicroFxMode, fxMod.isFxTrigger, fxMod.withDefaultTearsRegion, fxMod.isDefaultTearsCompatCfg, fxMod.withDefaultBoardRegion, () => false, () => null,
     {}, {}, () => true, () => false
   );
 

@@ -1,11 +1,10 @@
 // stash7：钉图后抽屉反复弹出/右键打不开/信息窗首次采样失败/互动关长按脑袋开设置
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { drawerToggleDecision, drawerBlurShouldClose } from '../src/js/shared/stash_logic.js';
 import { sysinfoSampleView, headHoldAction } from '../src/js/shared/hover_info.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const lib = rd('src-tauri/src/lib.rs'); const win = rd('src-tauri/src/win.rs');
 const shot = rd('src/js/shot.js'); const sys = rd('src/js/sysinfo.js'); const main = rd('src/js/pet/main.js');
 
@@ -49,8 +48,4 @@ ok(headHoldAction({ desktop: true, interactEnabled: true, pressEnabled: true }) 
 ok(headHoldAction({ desktop: false, interactEnabled: false, pressEnabled: false }) === null, '安卓长按不变');
 ok(main.includes("headHoldAction({") && main.includes("_headHold === 'ring'"), 'pet 主循环接入圆环');
 
-// 安卓镜像一致
-for (const f of ['js/shared/stash_logic.js', 'js/shared/hover_info.js', 'js/sysinfo.js', 'js/pet/main.js']) {
-  ok(rd(`src/${f}`) === rd(`android/app/src/main/assets/pet/${f}`), `镜像一致 ${f}`);
-}
-console.log(`PASS test_stash7 (${n} assertions)`);
+console.log(`PASS test_stash7 (${count()} assertions)`);

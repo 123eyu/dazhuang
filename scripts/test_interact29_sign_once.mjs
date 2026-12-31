@@ -2,7 +2,8 @@
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root=path.join(path.dirname(fileURLToPath(import.meta.url)),'..'); let n=0;
-const ok=(c,m)=>{assert.ok(c,m);n++;};
+import { harness } from './test_harness.mjs';
+const { ok, count } = harness();
 const s=fs.readFileSync(path.join(root,'src/js/panel/page_interact.js'),'utf8');
 const remind=fs.readFileSync(path.join(root,'src/js/panel/page_remind.js'),'utf8');
 const cnt=(re)=>(s.match(re)||[]).length;
@@ -15,4 +16,4 @@ ok(!remind.includes('sign-phrases'),'提醒页无残留副本');
 ok(cnt(/sign-phrases-save'\)/g)===1,'保存绑定只一份');
 ok(s.includes('PS.cfg.pet.sign_phrases = lines.length'),'保存照常');
 ok(s.includes('PS.cfg.pet.sign_phrases = SIGN_PHRASES.slice()'),'恢复默认照常');
-console.log(`test_interact29_sign_once: ${n} assertions passed`);
+console.log(`test_interact29_sign_once: ${count()} assertions passed`);

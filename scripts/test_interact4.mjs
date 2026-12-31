@@ -134,7 +134,7 @@ test('退出按钮与删除角色按钮同色（interact.5）', () => {
 test('电脑端面板标题随角色名，托盘/app 名未改', () => {
   assert.ok(store.includes('bridge.setPanelTitle(title)'));
   assert.ok(store.includes('document.title = title'));
-  assert.ok(bridge.includes("invoke('set_panel_title'"));
+  assert.ok(bridge.includes("invokeOr('set_panel_title'"));
   assert.ok(rust.includes('fn set_panel_title'));
   const conf = read('src-tauri/tauri.conf.json');
   assert.ok(conf.includes('"productName": "DaZhuang"') || conf.includes('大壮'));

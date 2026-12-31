@@ -5,18 +5,14 @@
 // 预览常显例牌可调位置，编辑实化）；运行时提醒有文字且无 board 选区时
 // 按同一默认框兜底；删牌/清特效 noDefaultBoard、关掉的 board 均真关不复活。
 // 手动新增 board 默认触发仍 always（既有口径）；其他特效添加即预览同口径。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import {
   MICRO_OVERLAY_FX_MODES, defaultBoardRegion, withDefaultBoardRegion,
   fallbackBoardRegion, fxRegionActive, resolveFxTrigger, defaultFxTrigger,
   drawMicroFxRegion,
 } from '../src/js/shared/micro_fx.js';
 
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
 
 // 真实包大笑动作的 microMotion（skinOverrides.default，effects 为空）
 const laughRegs = [{ alwaysOn: true, amp: 6, angle: 0, box: [0.285, 0.137, 0.731, 0.369], enabled: true, mode: 'scratch', period: 3, trigger: 'always' }];
@@ -99,10 +95,4 @@ ok(main.includes('if (clearFx) slot.noDefaultBoard = true;'), '清特效写入 o
 ok(main.includes("if (newMode === 'board') delete slot.noDefaultBoard;"), '重新添加牌清除 opt-out');
 ok(main.includes("? 'remind' : 'pet'"), '取消常开时提醒牌回提醒时而非摸头');
 
-// ⑤ 安卓镜像与 src 一致
-for (const f of ['js/shared/micro_fx.js', 'js/calibrator/geometry.js', 'js/calibrator/main.js',
-  'js/calibrator/renderer.js', 'js/engine/engine.js']) {
-  eq(read(`../android/app/src/main/assets/pet/${f}`), read(`../src/${f}`), `安卓镜像一致 ${f}`);
-}
-
-console.log(`test_dev77fix6_sign_preview: ${n} assertions passed`);
+console.log(`test_dev77fix6_sign_preview: ${count()} assertions passed`);

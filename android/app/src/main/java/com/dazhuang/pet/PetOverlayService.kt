@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -22,9 +25,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 
 class PetOverlayService : Service() {
@@ -35,12 +36,14 @@ class PetOverlayService : Service() {
     private lateinit var root: FrameLayout
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var audio: AudioManager
-    private var fullscreenPanel = false
     private var petHidden = false
-    private var panelOverlayHidden = false
     private var lastAudioPlaying: Boolean? = null
     private var powerManager: PowerManager? = null
-    // 输入法（软键盘）当前高度；桌宠或面板据此避让
+    // 电源互动数据源（安卓补齐，与桌面 Rust power-state 同形状）：
+    // 动态注册插拔+电量广播，跃迁判定仍在前端 shared/power_react，不改 JS 逻辑
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var lastPowerPayload: String? = null
+    // 输入法（软键盘）当前高度；桌宠据此避让
     private var imePx = 0
     private var imeAutoHidden = false
     private val main = Handler(Looper.getMainLooper())
@@ -85,45 +88,21 @@ class PetOverlayService : Service() {
     /** 主线程统一应用窗口矩形 + WebView 大小/平移（同一帧生效，避免画面跳动） */
     private fun applyGeometryOnMain() {
         if (!running) return
-        val d = resources.displayMetrics.density.let { if (it > 0f) it else 1f }
-        if (fullscreenPanel) {
-            val dm = resources.displayMetrics
-            params.width = WindowManager.LayoutParams.MATCH_PARENT
-            // 面板全屏时键盘弹出要把窗口底部收上去，输入框才不会被挡住
-            params.height = if (imePx > 0) {
-                (dm.heightPixels - imePx).coerceAtLeast(dm.heightPixels / 3)
-            } else {
-                WindowManager.LayoutParams.MATCH_PARENT
-            }
-            params.x = 0
-            params.y = 0
-            val lp = web.layoutParams
-            if (lp != null && (lp.width != WindowManager.LayoutParams.MATCH_PARENT
-                    || lp.height != WindowManager.LayoutParams.MATCH_PARENT)) {
-                lp.width = WindowManager.LayoutParams.MATCH_PARENT
-                lp.height = WindowManager.LayoutParams.MATCH_PARENT
-                web.layoutParams = lp
-            }
-            web.translationX = 0f
-            web.translationY = 0f
-        } else {
-            val cw = if (cropW > 0) cropW else canvasW.coerceAtLeast(1)
-            val ch = if (cropH > 0) cropH else canvasH.coerceAtLeast(1)
-            params.x = kotlin.math.round((canvasX + cropX) * d).toInt()
-            params.y = kotlin.math.round((canvasY + cropY) * d).toInt()
-            params.width = kotlin.math.round(cw * d).toInt()
-            params.height = kotlin.math.round(ch * d).toInt()
-            val wpx = kotlin.math.round(canvasW.coerceAtLeast(1) * d).toInt()
-            val hpx = kotlin.math.round(canvasH.coerceAtLeast(1) * d).toInt()
-            val lp = web.layoutParams
-            if (lp != null && (lp.width != wpx || lp.height != hpx)) {
-                lp.width = wpx
-                lp.height = hpx
-                web.layoutParams = lp
-            }
-            web.translationX = -kotlin.math.round(cropX * d).toFloat()
-            web.translationY = -kotlin.math.round(cropY * d).toFloat()
+        val d = density()
+        params.x = kotlin.math.round((canvasX + cropX) * d).toInt()
+        params.y = kotlin.math.round((canvasY + cropY) * d).toInt()
+        params.width = kotlin.math.round(cropW * d).toInt()
+        params.height = kotlin.math.round(cropH * d).toInt()
+        val wpx = kotlin.math.round(canvasW * d).toInt()
+        val hpx = kotlin.math.round(canvasH * d).toInt()
+        val lp0 = web.layoutParams
+        if (lp0 != null && (lp0.width != wpx || lp0.height != hpx)) {
+            lp0.width = wpx
+            lp0.height = hpx
+            web.layoutParams = lp0
         }
+        web.translationX = -kotlin.math.round(cropX * d).toFloat()
+        web.translationY = -kotlin.math.round(cropY * d).toFloat()
         val lp = web.layoutParams
         // flags 也要参与比较：隐藏/显示只改 flags 不改矩形，漏掉会导致窗口一直不可触摸
         val cur = intArrayOf(
@@ -149,14 +128,10 @@ class PetOverlayService : Service() {
         }
     }
 
-    /** 统一可见性/可触摸判定：面板打开时整屏可见；桌宠模式只在未隐藏/未被键盘收起时显示 */
+    /** 统一可见性/可触摸判定：只在未隐藏/未被键盘收起时显示（设置页是独立 Activity，不动悬浮窗） */
     private fun applyOverlayVisibility() {
         if (!running) return
-        if (fullscreenPanel) {
-            web.visibility = View.VISIBLE
-            return
-        }
-        web.visibility = if (petHidden || imeAutoHidden || panelOverlayHidden) View.GONE else View.VISIBLE
+        web.visibility = if (petHidden || imeAutoHidden) View.GONE else View.VISIBLE
         params.flags = petWindowFlags()
         applyParamsNow()
     }
@@ -171,7 +146,7 @@ class PetOverlayService : Service() {
             } catch (_: Exception) {
                 true
             }
-            if (!interactive || petHidden || panelOverlayHidden || fullscreenPanel) {
+            if (!interactive || petHidden) {
                 if (lastAudioPlaying == true) {
                     lastAudioPlaying = false
                     PetBridge.emit(web, "audio", "{\"peak\":0.0}")
@@ -201,10 +176,10 @@ class PetOverlayService : Service() {
         }
     }
 
-    /** 面板是整屏悬浮窗，用返回键兜底关闭，避免页面卡住时退不出来；同时采集屏幕原始触摸坐标防窗口跟随漂移 */
+    /** 采集屏幕原始触摸坐标防窗口跟随漂移 */
     private inner class PetWebView(ctx: android.content.Context) : WebView(ctx) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            val d = resources.displayMetrics.density.let { if (it > 0f) it else 1f }
+            val d = density()
             rawTouchX = ev.rawX / d
             rawTouchY = ev.rawY / d
             rawTouchTs = System.currentTimeMillis()
@@ -221,16 +196,6 @@ class PetOverlayService : Service() {
             }
             return super.dispatchTouchEvent(ev)
         }
-
-        override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-            if (fullscreenPanel &&
-                event.keyCode == android.view.KeyEvent.KEYCODE_BACK &&
-                event.action == android.view.KeyEvent.ACTION_UP) {
-                setPanel(false, "home")
-                return true
-            }
-            return super.dispatchKeyEvent(event)
-        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -243,7 +208,6 @@ class PetOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         running = true
-        captureContext(this)
         startForegroundNotification()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         // 部分机型/系统组件被禁用时 PetWebView 构造会抛异常，
@@ -255,13 +219,7 @@ class PetOverlayService : Service() {
             stopSelf()
             return
         }
-        web.setBackgroundColor(Color.TRANSPARENT)
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = true
-            mediaPlaybackRequiresUserGesture = false
-        }
+        web.configurePetWebView(Color.TRANSPARENT)
         val density = resources.displayMetrics.density
         val width = (220 * density).toInt()
         val height = (520 * density).toInt()
@@ -275,23 +233,7 @@ class PetOverlayService : Service() {
             x = (40 * density).toInt()
             y = (160 * density).toInt()
         }
-        val loader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/petchar/", WebViewAssetLoader.InternalStoragePathHandler(this, CharacterStore.charactersDir(this)))
-            .build()
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: android.webkit.WebResourceRequest
-            ): Boolean = request.url.host != "appassets.androidplatform.net"
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: android.webkit.WebResourceRequest
-            ): android.webkit.WebResourceResponse? {
-                return loader.shouldInterceptRequest(request.url)
-            }
-        }
+        web.webViewClient = petAssetWebViewClient(this)
         web.addJavascriptInterface(PetBridge(this, web, closeAction = null), "PetBridge")
         installImeWatcher()
         web.loadUrl("https://appassets.androidplatform.net/assets/pet/pet.html")
@@ -311,9 +253,72 @@ class PetOverlayService : Service() {
         }
         audio = getSystemService(AUDIO_SERVICE) as AudioManager
         powerManager = getSystemService(POWER_SERVICE) as? PowerManager
-        panelOverlayHidden = false
         lastAudioPlaying = null
         main.postDelayed(audioTick, AUDIO_POLL_MS)
+        registerBatteryWatcher()
+    }
+
+    /** 注册电池广播并延迟发一次基线（等 JS 监听就绪；前端首次采样不报插/拔，只低电量提醒一次） */
+    private fun registerBatteryWatcher() {
+        if (batteryReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                intent?.let { emitPowerState(it) }
+            }
+        }
+        batteryReceiver = receiver
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+        } catch (_: Exception) {
+            batteryReceiver = null
+            return
+        }
+        main.postDelayed({
+            // 粘性广播取当前电量作基线；与注册时回调重复也无妨，前端去重跃迁
+            try {
+                registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    ?.let { emitPowerState(it) }
+            } catch (_: Exception) {
+            }
+        }, 3000L)
+    }
+
+    private fun emitPowerState(intent: Intent) {
+        if (!::web.isInitialized) return
+        // 插拔广播不带电量 extras，回查粘性电量广播补 pct，ac 以本次动作为准
+        val batt = if (intent.action == Intent.ACTION_BATTERY_CHANGED) intent else try {
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) {
+            null
+        }
+        val level = batt?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batt?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val plugged = batt?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val status = batt?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val present = level >= 0 && scale > 0
+        val ac = when (intent.action) {
+            Intent.ACTION_POWER_CONNECTED -> true
+            Intent.ACTION_POWER_DISCONNECTED -> false
+            else -> plugged != 0
+        }
+        val payload = JSONObject()
+            .put("present", present)
+            .put("ac", ac)
+            .put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING)
+            .put("pct", if (present) level * 100.0 / scale else JSONObject.NULL)
+            .toString()
+        if (payload == lastPowerPayload) return
+        lastPowerPayload = payload
+        PetBridge.emit(web, "power-state", payload)
     }
 
     /** 监听软键盘：键盘弹出时面板上移、桌宠自动让开，不会被输入法压住 */
@@ -338,12 +343,7 @@ class PetOverlayService : Service() {
 
     private fun applyImeState() {
         val dm = resources.displayMetrics
-        if (fullscreenPanel) {
-            // 面板是全屏窗口，键盘弹出时把窗口底部收上去（高度在 applyGeometryOnMain 里按 imePx 算）
-            applyParamsNow()
-            return
-        }
-        // 桌宠模式下：人物被键盘盖住时先收起来，键盘收起再放出来
+        // 人物被键盘盖住时先收起来，键盘收起再放出来
         val covered = imePx > 0 && (params.y + params.height) > dm.heightPixels - imePx
         if (covered && !imeAutoHidden) {
             imeAutoHidden = true
@@ -362,22 +362,11 @@ class PetOverlayService : Service() {
                 val pl = intent.getStringExtra("payload") ?: "{}"
                 if (ev.isNotEmpty()) PetBridge.emit(web, ev, pl)
             }
-            ACTION_OPEN_PANEL -> setPanel(true, intent.getStringExtra("page") ?: "look")
             ACTION_SHOW_PET -> {
                 getSharedPreferences("pet", Context.MODE_PRIVATE)
                     .edit().putBoolean("user_closed", false).apply()
                 showPet(true)
                 PetBridge.emit(web, "panel-cmd", "{\"cmd\":\"set-hidden\",\"hidden\":false}")
-            }
-            ACTION_HIDE_PANEL -> ui {
-                // 保持悬浮桌宠在设置页期间可见并可拖动，方便实时预览大小/角色/皮肤/动作效果
-                panelOverlayHidden = false
-                applyOverlayVisibility()
-            }
-            ACTION_SHOW_PANEL -> ui {
-                // 设置页 Activity 关闭时还原悬浮窗
-                panelOverlayHidden = false
-                applyOverlayVisibility()
             }
             ACTION_QUIT -> quit()
         }
@@ -410,6 +399,14 @@ class PetOverlayService : Service() {
     override fun onDestroy() {
         running = false
         main.removeCallbacks(audioTick)
+        batteryReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+        }
+        batteryReceiver = null
+        lastPowerPayload = null
         super.onDestroy()
         // onCreate 可能在创建 WebView / startForeground 阶段就失败（部分机型
         // WebView 被禁用/无悬浮窗权限），此时 web、wm 仍是未初始化的 lateinit，
@@ -456,9 +453,6 @@ class PetOverlayService : Service() {
         }
     }
 
-    /** 原生像素级 TouchableRegion 是否可用；false 时前端改用紧缩窗口兜底防挡点击 */
-    fun isTouchRegionActive(): Boolean = touchRegionApi
-
     /** 前端命中掩膜（w×h 网格，字节值 0/1）→ 窗口可触摸区域；窗口本身尺寸位置不变 */
     fun setHitMask(w: Int, h: Int, cells: String) {
         if (w <= 0 || h <= 0 || cells.length < w * h) return
@@ -468,13 +462,8 @@ class PetOverlayService : Service() {
             hitMaskW = w
             hitMaskH = h
             hitMaskCells = bytes
-            if (!running || fullscreenPanel) return@synchronized null
-            val d = resources.displayMetrics.density.let { if (it > 0f) it else 1f }
-            val cwDp = if (canvasW > 0) canvasW else 1
-            val chDp = if (canvasH > 0) canvasH else 1
-            val cW = if (cropW > 0) cropW else cwDp
-            val cH = if (cropH > 0) cropH else chDp
-            Pair(intArrayOf(cwDp, chDp, cW, cH, cropX, cropY), d)
+            if (!running) return@synchronized null
+            Pair(currentTouchDims(), density())
         }
         val built = if (reg != null) buildTouchRegion(bytes, w, h, reg.first, reg.second) else null
         synchronized(this) {
@@ -488,6 +477,13 @@ class PetOverlayService : Service() {
             }
         }
     }
+
+    private fun density(): Float =
+        resources.displayMetrics.density.let { if (it > 0f) it else 1f }
+
+    /** 触摸区换算尺寸：画布/裁切恒 >0（初值与 setWindowRect/setCropRect 钳制保证），无 fallback */
+    private fun currentTouchDims(): IntArray =
+        intArrayOf(canvasW, canvasH, cropW, cropH, cropX, cropY)
 
     private fun buildTouchRegion(
         cells: ByteArray, w: Int, h: Int, dims: IntArray, d: Float
@@ -528,16 +524,11 @@ class PetOverlayService : Service() {
         val cells = hitMaskCells
         val w = hitMaskW
         val h = hitMaskH
-        if (cells == null || w <= 0 || h <= 0 || fullscreenPanel) {
+        if (cells == null || w <= 0 || h <= 0) {
             touchRegion = null
             return
         }
-        val d = resources.displayMetrics.density.let { if (it > 0f) it else 1f }
-        val cwDp = if (canvasW > 0) canvasW else 1
-        val chDp = if (canvasH > 0) canvasH else 1
-        val cW = if (cropW > 0) cropW else cwDp
-        val cH = if (cropH > 0) cropH else chDp
-        touchRegion = buildTouchRegion(cells, w, h, intArrayOf(cwDp, chDp, cW, cH, cropX, cropY), d)
+        touchRegion = buildTouchRegion(cells, w, h, currentTouchDims(), density())
     }
 
     /** 反射注册隐藏 API OnComputeInternalInsetsListener：把窗口可触摸区域收缩为人物像素范围，
@@ -590,7 +581,7 @@ class PetOverlayService : Service() {
                     try {
                         val info = args[0]
                         val reg = touchRegion
-                        if (!fullscreenPanel && reg != null && !reg.isEmpty) {
+                        if (reg != null && !reg.isEmpty) {
                             (regionField.get(info) as? Region)?.set(reg)
                             setInsetsM.invoke(info, 3) // TOUCHABLE_INSETS_REGION
                         } else {
@@ -643,12 +634,10 @@ class PetOverlayService : Service() {
         // 桥线程只更新几何字段并排一个 main post（scheduleLayoutUpdate），不再 ui{} 叠一层
         synchronized(this) {
             if (!running) return
-            // 面板打开期间前端算出来的仍是桌宠画布尺寸，先记下来，等面板关闭时按它还原
             canvasX = x
             canvasY = y
             canvasW = w
             canvasH = h
-            if (fullscreenPanel) return
             rebuildTouchRegionLocked()
             scheduleLayoutUpdate()
         }
@@ -660,45 +649,6 @@ class PetOverlayService : Service() {
             petHidden = !show
             if (show) imeAutoHidden = false
             applyOverlayVisibility()
-        }
-    }
-
-    fun setPanel(open: Boolean, page: String) {
-        ui {
-            if (!running) return@ui
-            if (open == fullscreenPanel) {
-                // 状态没变化时只把页面发过去，避免重复改窗口尺寸
-                if (open) PetBridge.emit(web, "panel-open", "{\"page\":\"$page\"}")
-                return@ui
-            }
-            fullscreenPanel = open
-            panelOverlayHidden = false
-            if (open) {
-                // 面板需要可触摸、可聚焦（输入框、滚动），去掉 NOT_FOCUSABLE / NOT_TOUCH_MODAL；
-                // 同时去掉 LAYOUT_NO_LIMITS，让整页落在状态栏以下，标题栏不会被状态栏压住
-                params.flags = 0
-            } else {
-                // 关键修复：面板关闭必须还原成桌宠尺寸和常规标志，
-                // 否则整屏的不可见窗口会把所有触摸事件吃掉，导致无法滑动、无法切换应用
-                params.flags = petWindowFlags()
-            }
-            try {
-                applyGeometryOnMain()
-                applyOverlayVisibility()
-                web.requestApplyInsets()
-                applyImeState()
-                // 面板期间 touchRegion 被置空（整窗可触摸），关闭后立刻重建并
-                // 触发 insets 重算，否则要等下一次掩膜变化边缘才恢复穿透
-                if (!open) {
-                    synchronized(this@PetOverlayService) { rebuildTouchRegionLocked() }
-                    if (touchRegionApi && ::root.isInitialized) root.requestLayout()
-                }
-            } catch (e: Exception) {
-                // 忽略
-            }
-            val event = if (open) "panel-open" else "panel-close"
-            val payload = if (open) "{\"page\":\"$page\"}" else "{}"
-            PetBridge.emit(web, event, payload)
         }
     }
 
@@ -735,7 +685,6 @@ class PetOverlayService : Service() {
     companion object {
         const val ACTION_RELOAD = "com.dazhuang.pet.RELOAD"
         const val ACTION_BROADCAST = "com.dazhuang.pet.BROADCAST"
-        const val ACTION_OPEN_PANEL = "com.dazhuang.pet.OPEN_PANEL"
         const val ACTION_SHOW_PET = "com.dazhuang.pet.SHOW_PET"
         const val ACTION_QUIT = "com.dazhuang.pet.QUIT"
 
@@ -761,28 +710,6 @@ class PetOverlayService : Service() {
             return o.toString()
         }
 
-        /** 设置页（PanelActivity）打开时 Service 暂时把悬浮窗收起来，避免两层叠在一起；
-         *  Activity 关闭时再还原 */
-        fun onPanelOpen(open: Boolean) {
-            if (!running) return
-            try {
-                val ctx = appContext ?: return
-                ctx.startService(Intent(ctx, PetOverlayService::class.java)
-                    .setAction(if (open) ACTION_HIDE_PANEL else ACTION_SHOW_PANEL))
-            } catch (_: Exception) {}
-        }
-
-        // 上面两个 action：隐藏/还原悬浮窗（但不改 window 尺寸，只是设 NOT_TOUCHABLE + GONE/VISIBLE）
-        const val ACTION_HIDE_PANEL = "com.dazhuang.pet.HIDE_PANEL"
-        const val ACTION_SHOW_PANEL = "com.dazhuang.pet.SHOW_PANEL"
-
-        @Volatile
-        private var appContext: android.content.Context? = null
-
-        fun captureContext(ctx: android.content.Context) {
-            appContext = ctx.applicationContext
-        }
-
         fun requestReload(ctx: Context) {
             if (!running) return
             try {
@@ -802,9 +729,5 @@ class PetOverlayService : Service() {
             } catch (_: Exception) {}
         }
 
-        fun requestOpenPanel(ctx: Context, page: String) {
-            // 已改走独立 Activity：这里也直接启动 Activity，不再绕 Service 改窗口尺寸
-            PanelActivity.launch(ctx, page)
-        }
     }
 }

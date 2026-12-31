@@ -1,7 +1,8 @@
 // 暂存抽屉（独立小窗，贴大壮侧边）：全部/文字/图片，点条目复制回剪贴板并关闭。
 // 关闭时清空 DOM 释放缩略图内存；列表数据只在打开期间持有。
 import { bridge } from './bridge.js';
-import { filterStashItems, stashTimeLabel, applyStashSelect, selectAllStash, stashDragPayload, dragOutSuppressUntil, isDragOutClickSuppressed } from './shared/stash_logic.js';
+import { filterStashItems, stashTimeLabel, selectAllStash, stashItemTitle } from './shared/stash_logic.js';
+import { createStashDragState, bindStashDragOut, stashDragClickSuppressed, stashSelectClick } from './shared/stash_dom.js';
 import { esc } from './shared/modal.js';
 
 const root = document.getElementById('stash-root');
@@ -11,8 +12,7 @@ let vaultItems = null;
 let vaultState = 'unknown'; // unknown=未向 Rust 校验（显示加载中）/ locked / unlocked；不得把 unknown 当锁定渲染
 let sel = 0;
 let picked = { selected: [], anchor: null }; // Ctrl/Shift 多选（stash9）
-let dragOutSuppressExpiry = 0; // 拖出结束后的误复制抑制过期时刻（stash10）
-let dragOutCleanup = null;
+const dragState = createStashDragState(); // 拖出清理+误复制抑制（stash10）
 let toastTimer = 0;
 let preview = null; // stash22 抽屉内大图预览 { id, name, w, h, url }；null=未开，抽屉不退出
 
@@ -91,26 +91,17 @@ function render() {
         <span class="badge">${stashTimeLabel(it.ts)}</span>
       </div>`).join('')}</div>`;
   } else {
-    body = list.map((it, i) => it.kind === 'image' ? `
+    body = list.map((it, i) => `
       <div class="item ${i === sel ? 'sel' : ''}" data-id="${esc(it.id)}" data-i="${i}">
-        <img src="${it.thumb || ''}" alt="" draggable="false" style="width:44px;height:44px;object-fit:cover;border-radius:8px;flex:none">
+        ${it.kind === 'image' ? `<img src="${it.thumb || ''}" alt="" draggable="false" style="width:44px;height:44px;object-fit:cover;border-radius:8px;flex:none">` : ''}
         <div class="body">
-          <div class="text">${esc(it.name || '图片')}</div>
-          <div class="meta">${it.w}×${it.h} · ${stashTimeLabel(it.ts)} ${it.pinned ? '<span class="pin">★ 置顶</span>' : ''}</div>
+          <div class="text">${esc(stashItemTitle(it))}</div>
+          <div class="meta">${it.kind === 'image' ? `${it.w}×${it.h} · ` : ''}${stashTimeLabel(it.ts)} ${it.pinned ? '<span class="pin">★ 置顶</span>' : ''}</div>
         </div>
         <div class="ops">
-          <button data-op="zoom" title="放大查看（抽屉不退出）">🔍</button>
-          <button data-op="pin" title="${it.pinned ? '取消置顶' : '置顶'}">★</button>
-          <button data-op="del" title="删除">✕</button>
-        </div>
-      </div>` : `
-      <div class="item ${i === sel ? 'sel' : ''}" data-id="${esc(it.id)}" data-i="${i}">
-        <div class="body">
-          <div class="text">${esc(it.text || '')}</div>
-          <div class="meta">${stashTimeLabel(it.ts)} ${it.pinned ? '<span class="pin">★ 置顶</span>' : ''}</div>
-        </div>
-        <div class="ops">
-          <button data-op="remind" title="加提醒">⏰</button>
+          ${it.kind === 'image'
+            ? '<button data-op="zoom" title="放大查看（抽屉不退出）">🔍</button>'
+            : '<button data-op="remind" title="加提醒">⏰</button>'}
           <button data-op="pin" title="${it.pinned ? '取消置顶' : '置顶'}">★</button>
           <button data-op="del" title="删除">✕</button>
         </div>
@@ -195,11 +186,7 @@ function bindDrag() {
     if (e.button !== 0 || e.target.closest('button')) return;
     dragging = true;
     await bridge.stashDrawerDragging(true);
-    try {
-      const win = window.__TAURI__ && window.__TAURI__.window
-        && window.__TAURI__.window.getCurrentWindow();
-      if (win && win.startDragging) await win.startDragging();
-    } catch (_) { /* 拖拽失败不影响使用 */ }
+    try { await bridge.startWindowDrag(); } catch (_) { /* 拖拽失败不影响使用 */ }
   });
 }
 window.addEventListener('mouseup', () => {
@@ -248,48 +235,14 @@ function bind() {
     });
   });
   root.querySelectorAll('[data-id]').forEach(el => {
-    el.addEventListener('mousedown', e => {
-      if (e.button !== 0 || e.target.closest('[data-op]')) return;
-      // 关原生拖拽/文本选中：原生 img 拖拽只带单张缩略图，会抢掉 OLE 多文件拖出（stash10）
-      e.preventDefault();
-      if (dragOutCleanup) dragOutCleanup();
-      const startX = e.clientX, startY = e.clientY;
-      const dragId = el.dataset.id;
-      let started = false;
-      const cleanup = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', cleanup);
-        window.removeEventListener('blur', cleanup);
-        if (dragOutCleanup === cleanup) dragOutCleanup = null;
-      };
-      const onMove = async ev => {
-        if (started || Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
-        started = true;
-        const payload = stashDragPayload(visible(), picked.selected, dragId);
-        try {
-          const dropped = await bridge.stashDragOut(payload.ids);
-          if (dropped) toast(`已拖出 ${payload.ids.length} 条`);
-        } catch (err) { toast(String(err)); }
-        finally {
-          cleanup();
-          dragOutSuppressExpiry = dragOutSuppressUntil(Date.now());
-        }
-      };
-      dragOutCleanup = cleanup;
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', cleanup);
-      window.addEventListener('blur', cleanup);
+    bindStashDragOut(el, dragState, {
+      getVisibleItems: () => visible(), getSelected: () => picked.selected,
+      dragId: el.dataset.id, dragOut: ids => bridge.stashDragOut(ids), toast,
     });
-    el.addEventListener('dragstart', e => e.preventDefault());
     el.addEventListener('click', async e => {
-      if (isDragOutClickSuppressed(dragOutSuppressExpiry, Date.now())) return;
-      if ((e.ctrlKey || e.metaKey || e.shiftKey) && !e.target.closest('[data-op]')) {
-        const ids = visible().map(x => x.id);
-        picked = applyStashSelect(picked, ids, Number(el.dataset.i) || 0,
-          { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
-        render();
-        return;
-      }
+      if (stashDragClickSuppressed(dragState)) return;
+      const selPicked = stashSelectClick(e, picked, visible().map(x => x.id), Number(el.dataset.i) || 0);
+      if (selPicked) { picked = selPicked; render(); return; }
       const it = items.find(x => x.id === el.dataset.id);
       const opBtn = e.target.closest('[data-op]');
       if (opBtn && it) {

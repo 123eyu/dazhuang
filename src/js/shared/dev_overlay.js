@@ -4,6 +4,9 @@
 // 无眼框按上半身降级并标注），蓝虚线框 = 身体区（可见盒，头部填充区分）；
 // 圆环打开时另画扇区边界/中心圆/触发半径（判定口径，非视觉环口径）。
 // 只画在桌宠画布上，不改裁切/穿透/拖拽/判定。默认关，关时 main 不调用本模块。
+import { mapVisibleBox } from './android_crop.js';
+import { RING_HIT_INNER_K, RING_HIT_OUTER_K, ringSectorAt } from './ring_hold.js';
+export { RING_HIT_INNER_K, RING_HIT_OUTER_K, ringSectorAt };
 
 export function devOverlayOn(pet) {
   return !!(pet && pet.dev_overlay);
@@ -28,16 +31,14 @@ export function devOverlayRects({ crop = null, lay = null, box = null } = {}) {
     };
   }
   let visible = null;
-  if (box && [box.x, box.y, box.w, box.h].every(fin) && box.w > 0 && box.h > 0) {
-    const baseW = fin(lay.baseW) && lay.baseW > 0 ? lay.baseW : W;
-    const petH = fin(lay.petH) && lay.petH > 0 ? lay.petH : H;
-    const x = (lay.padL || 0) + box.x * baseW;
-    const y = (lay.padT || 0) + (lay.headroom || 0) + box.y * petH;
+  const mapped = mapVisibleBox(lay, box);
+  if (mapped) {
+    // 绿框口径：左上钳进画布，宽高只钳到画布尺寸（可伸出右/下界，绘制自然裁剪）
     visible = {
-      x: Math.max(0, Math.min(W, x)),
-      y: Math.max(0, Math.min(H, y)),
-      w: Math.max(1, Math.min(W, box.w * baseW)),
-      h: Math.max(1, Math.min(H, box.h * petH)),
+      x: Math.max(0, Math.min(W, mapped.x)),
+      y: Math.max(0, Math.min(H, mapped.y)),
+      w: Math.max(1, Math.min(W, mapped.w)),
+      h: Math.max(1, Math.min(H, mapped.h)),
     };
   }
   return { window: win, visible };
@@ -86,27 +87,7 @@ export function devHeadOverlay({ lay = null, visible = null, headNorm = null } =
   };
 }
 
-// ---------- 圆环判定几何（Dev.77 fix4） ----------
-// 与 pet/ring.js ringHit 同口径：d < 0.44R = 中心（设置），d > 1.3R = 无触发，
-// 其间按 atan2(dy,dx)+PI/2 等分扇区（0 号扇区在正上方）。注意与 fx 视觉环
-// 不同：视觉外圈是 R、内圈 0.42R，判定外半径 1.3R 比视觉环大一圈——
-// 开发者显示画的正是这个差。改 ringHit 判定必须同步这里的系数。
-export const RING_HIT_INNER_K = 0.44;
-export const RING_HIT_OUTER_K = 1.3;
-
-/** ringHit 的纯函数镜像（坐标任意同系），返回 -2 中心 / -1 无 / 扇区号。 */
-export function ringSectorAt(cx, cy, r, n, x, y) {
-  if (![cx, cy, r, x, y].every(fin) || r <= 0 || !Number.isInteger(n) || n <= 0) return -1;
-  const dx = x - cx;
-  const dy = y - cy;
-  const d = Math.hypot(dx, dy);
-  if (d < r * RING_HIT_INNER_K) return -2;
-  if (d > r * RING_HIT_OUTER_K) return -1;
-  let a = Math.atan2(dy, dx) + Math.PI / 2;
-  if (a < 0) a += Math.PI * 2;
-  return Math.min(n - 1, Math.floor((a / (Math.PI * 2)) * n));
-}
-
+// ---------- 圆环判定几何（单源在 ring_hold.js，stash32） ----------
 /**
  * 圆环开发者显示几何（画布逻辑坐标，纯函数）。
  * items: [{label}]，active: ringHit 结果（-2/-1/扇区号）。

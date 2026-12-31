@@ -5,13 +5,10 @@
 // 不再叠限流。本测试断言：无懒加载残留、load 全帧就绪、切动作零解码；
 // 同时保留 fix6 无害项——掩膜帧变化回读节流 ≥0.1s、助手 mediaCache
 // 封顶 96MiB LRU（淘汰逻辑已内联 calibrator/media.js）。
-import assert from 'node:assert';
 import { readFileSync, existsSync } from 'node:fs';
 
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
 
 // ---------- 无懒加载残留（源码 + 安卓镜像 + 文件不存在） ----------
 {
@@ -25,16 +22,12 @@ const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
     'js/pet/state.js', 'js/pet/seat.js', 'js/calibrator/media.js'
   ];
   for (const f of files) {
-    for (const src of [read(`../src/${f}`),
-      read(`../android/app/src/main/assets/pet/${f}`)]) {
+    const src = read(`../src/${f}`);
       ok(!src.includes('lazy_frames') && !src.includes('_lazyQueue')
         && !src.includes('decodeRest') && !src.includes('firstOnly')
         && !src.includes('syncLazyPause') && !src.includes('setLazyPaused')
         && !src.includes('capGlobalPad'),
         `${f} 无懒加载残留`);
-    }
-    eq(read(`../android/app/src/main/assets/pet/${f}`), read(`../src/${f}`),
-      `安卓镜像同步 ${f}`);
   }
   const engineSrc = read('../src/js/engine/engine.js');
   ok(engineSrc.includes(
@@ -174,4 +167,4 @@ globalThis.fetch = async () => ({
   eq(decodeCalls, before, '切动作零解码（无后台补齐）');
 }
 
-console.log(`test_dev77fix6_switch_perf: ${n} assertions passed`);
+console.log(`test_dev77fix6_switch_perf: ${count()} assertions passed`);

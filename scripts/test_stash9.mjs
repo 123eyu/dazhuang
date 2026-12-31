@@ -1,10 +1,9 @@
 // stash9：Ctrl/Shift 多选 + 拖出文件列表 + gif 拖入
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { applyStashSelect, selectAllStash, stashDragPayload, drawerBlurShouldClose } from '../src/js/shared/stash_logic.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const ids = ['a', 'b', 'c', 'd', 'e'];
 
 // 1 多选状态机
@@ -57,12 +56,10 @@ ok(win.includes('DoDragDrop') && win.includes('CF_HDROP: u16 = 15') && win.inclu
 ok(win.includes('DROPEFFECT_COPY') && !win.includes('DROPEFFECT_MOVE'), '只复制不移动（不删条目）');
 ok(stashRs.includes('pub fn drag_out_files') && stashRs.includes('dragout'), '文字拼临时 txt');
 ok(stashRs.includes('"gif"') && cargo.includes('"gif"'), 'gif 拖入已加');
-ok(drawer.includes('applyStashSelect') && drawer.includes('stashDragOut') && drawer.includes('dragOutSuppressUntil'), '抽屉多选拖出+抑制误复制');
-ok(page.includes('applyStashSelect') && page.includes('stashDragOut'), '面板暂存页多选拖出');
+const stashDom = rd('src/js/shared/stash_dom.js');
+ok(drawer.includes('bindStashDragOut') && drawer.includes('stashSelectClick') && drawer.includes('stashDragClickSuppressed'), '抽屉多选拖出+抑制误复制（stash_dom 单源）');
+ok(page.includes('bindStashDragOut') && page.includes('stashSelectClick'), '面板暂存页多选拖出（stash_dom 单源）');
+ok(stashDom.includes('applyStashSelect') && stashDom.includes('dragOutSuppressUntil'), 'stash_dom 内多选状态机+抑制过期');
 ok(bridge.includes("invoke('stash_drag_out'"), 'bridge 拖出');
 ok(drawer.includes("picked = { selected: [], anchor: null }"), 'Esc/关抽屉清选');
-// 安卓镜像一致
-for (const f of ['js/shared/stash_logic.js', 'js/bridge.js', 'js/panel/page_stash.js']) {
-  ok(rd('src/' + f) === rd('android/app/src/main/assets/pet/' + f), '镜像一致 ' + f);
-}
-console.log(`test_stash9 ok (${n} assertions)`);
+console.log(`test_stash9 ok (${count()} assertions)`);

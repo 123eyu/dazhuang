@@ -21,6 +21,7 @@ export const BINDING_SLOTS = [
   { key: 'shot', label: '截图互动', desc: '按下截图（快捷键/立即截图）时切换，编辑期间保持' },
   { key: 'power', label: '接通电源', desc: '插上电源时切换（拔电源共用此动作）' },
   { key: 'lowbatt', label: '电量低', desc: '电量跌破阈值且未接电源时切换' },
+  { key: 'findme', label: '双击Ctrl找我', desc: '连按两次 Ctrl 时切换（未绑默认张望）' },
   { key: 'remindBoard', label: '提醒举牌', desc: '闹钟到期展示提醒牌时切换' },
   { key: 'remindThrow', label: '超时投掷', desc: '提醒超时未取消时循环投掷道具' },
   { key: 'poke', label: '戳头互动', desc: '单击/轻戳头部时切换' },

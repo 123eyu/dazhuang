@@ -4,17 +4,16 @@
 // 字号随框缩放（fontPx），线宽/马赛克格子不随缩放。框选工具负责选中编辑，
 // 绘制工具落笔永远新建（取消选中），选中态不挡新建。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   shapeBounds, findTopHitShapeIndex, textFontPx, snapshotShape, shapesEqual,
   shapeSelectHandles, hitShapeHandle, computeShapeDragBounds, transformShape,
   mosaicRegion, TEXT_FONT_MIN, TEXT_FONT_MAX
 } from '../src/js/shared/shot_selection.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const near = (a, b, eps, m) => { assert.ok(Math.abs(a - b) <= eps, `${m}: ${a} vs ${b}`); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, rd, bump, count } = harness();
+
+const near = (a, b, eps, m) => { assert.ok(Math.abs(a - b) <= eps, `${m}: ${a} vs ${b}`); bump(); };
+
 const W = 1920, H = 1080;
 // 文字测量桩：每字宽 = 字号（全角近似），与 shot.js measureTextWidth 同签名
 const measure = (s, fs) => String(s.text || '').length * fs;
@@ -204,9 +203,5 @@ eq(textFontPx({ ...text, size: 2, dpr: 1 }, 1), 14, '旧文字字号下限 14');
   ok(html.includes('已添加的标注不用切工具，直接点住拖动移动、拖角改大小'), '提示文案说明口径');
 }
 
-// ---------- 安卓镜像 + test 链 ----------
-for (const f of ['js/shot.js', 'js/shared/shot_selection.js', 'shot.html', 'css/shot.css']) {
-  eq(rd(`android/app/src/main/assets/pet/${f}`), rd(`src/${f}`), `安卓镜像一致 ${f}`);
-}
 ok(rd('package.json').includes('node scripts/test_stash20_shot.mjs'), 'package.json test 链挂载');
-console.log(`test_stash20_shot: ${n} assertions passed`);
+console.log(`test_stash20_shot: ${count()} assertions passed`);

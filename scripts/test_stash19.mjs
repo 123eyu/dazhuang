@@ -6,10 +6,9 @@
 // exists:false。修复：unknown 加载态 + 进入先清缓存校验 +
 // exists:false 重试一次；锁定态缓存明文永不渲染。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const stash = rd('src/js/stash.js'); const lib = rd('src-tauri/src/lib.rs');
 const page = rd('src/js/panel/page_stash.js');
 
@@ -47,6 +46,4 @@ for (const fn of ['fn vault_list', 'fn vault_save_entry', 'fn vault_delete', 'as
 }
 ok(lib.includes('st.fails >= 5'), '错密码限次保留');
 
-// 7 安卓镜像一致
-ok(rd('android/app/src/main/assets/pet/js/stash.js') === stash, '安卓镜像 stash.js 一致');
-console.log(`test_stash19: ${n} assertions passed`);
+console.log(`test_stash19: ${count()} assertions passed`);

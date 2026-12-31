@@ -1,6 +1,7 @@
 // 配置与动作定义：与旧版 pet.ini 完全兼容（单文件、可迁移）
 import { normalizeInteractConfig, defaultInteractConfig } from './shared/interact_logic.js';
 import { normalizeStashMax, resolveRightAction, resolveMiddleAction, STASH_TEXT_MAX_DEFAULT, STASH_IMAGE_MAX_DEFAULT } from './shared/stash_logic.js';
+import { unregisteredPetFields } from './shared/save_merge.js';
 // 统一动作画布与“着地/屁股”定位基准（所有动作切换、拖拽放手均以 (anchorX, anchorY) 落坐对齐）
 export const POSE_CANVAS = { W: 600, H: 712, anchorX: 284, anchorY: 496 };
 // 被拎起（struggle）时捏起尖端/抓点在原图中的精确坐标，拖拽时锁定跟随鼠标
@@ -462,6 +463,8 @@ export const DEFAULTS = {
     power_hold: 4,
     // 低电量阈值（%）：跌破且未接电源提醒一次；默认 20，上限自设不钳制
     lowbatt_pct: 20,
+    // 双击 Ctrl 找我：两次按下间隔上限（毫秒），默认 400，上限自设不钳制
+    findme_gap_ms: 400,
     loop: DEFAULT_LOOP.slice(),
     action_order: ACTIONS.map(a => a[0]),
     hide_key: 'Ctrl+Alt+H', clip: 1, music: 1, remember: 1, right_click: 1,
@@ -509,17 +512,26 @@ export const DEFAULTS = {
     // 头部互动（戳/按压/摸头/连戳）：开关、阈值、自定义台词、动作槽覆盖
     interact: defaultInteractConfig()
   },
-  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0, shots: 0, power: 0, lowbatt: 0 },
+  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0, shots: 0, power: 0, lowbatt: 0, findme: 0 },
   chars: {},
   ring: [],
   inst: {}
 };
 
+// 全键登记校验（stash32）：DEFAULTS.pet 每键必须进 save_merge 的
+// PANEL_PET_FIELDS 或豁免表，否则面板改了不进保存 patch、不落盘
+// （stash_direct_paste/findme_gap_ms/stash_dir 曾漏）。只报错不抛，
+// 免得一个面板保存 bug 把桌宠整窗砖掉；测试断言此清单为空。
+export const UNREGISTERED_PET_FIELDS = unregisteredPetFields(Object.keys(DEFAULTS.pet));
+if (UNREGISTERED_PET_FIELDS.length) {
+  console.error('[config] 未登记面板保存字段:', UNREGISTERED_PET_FIELDS.join(','));
+}
+
 const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay',
   'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring', 'stash_direct_paste', 'hover_info']);
-const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max',
+const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'findme_gap_ms', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
 
@@ -787,7 +799,8 @@ export function loadConfig(text, availableKeys) {
     cry: parseInt(st.cry || '0', 10) || 0,
     shots: parseInt(st.shots || '0', 10) || 0,
     power: parseInt(st.power || '0', 10) || 0,
-    lowbatt: parseInt(st.lowbatt || '0', 10) || 0
+    lowbatt: parseInt(st.lowbatt || '0', 10) || 0,
+    findme: parseInt(st.findme || '0', 10) || 0
   };
 
   cfg.reminders = [];
@@ -1071,6 +1084,7 @@ export function serializeConfig(cfg) {
   push('shot_hold', String(normalizeShotHold(p.shot_hold)));
   push('power_hold', String(normalizePowerHold(p.power_hold)));
   push('lowbatt_pct', String(normalizeLowbattPctCfg(p.lowbatt_pct)));
+  push('findme_gap_ms', String(Number.isFinite(Number(p.findme_gap_ms)) && Number(p.findme_gap_ms) > 0 ? Number(p.findme_gap_ms) : 400));
   push('pin_topmost', p.pin_topmost ? '1' : '0');
   push('music_peak', (Number.isFinite(Number(p.music_peak)) ? Number(p.music_peak) : 0.003).toFixed(5));
   push('skin', p.skin || DEFAULT_SKIN);
@@ -1113,6 +1127,7 @@ export function serializeConfig(cfg) {
   lines.push(`shots = ${cfg.stat.shots | 0}`);
   lines.push(`power = ${cfg.stat.power | 0}`);
   lines.push(`lowbatt = ${cfg.stat.lowbatt | 0}`);
+  lines.push(`findme = ${cfg.stat.findme | 0}`);
   for (const cid of Object.keys(cfg.chars || {})) {
     const cs = cfg.chars[cid];
     if (!cs) continue;

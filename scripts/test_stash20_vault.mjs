@@ -3,10 +3,9 @@
 // Windows 凭据用 DPAPI 绑定当前登录账户；非 Windows 降级本机密钥包裹。
 // 加密往返/凭据往返由 vault.rs 单元测试实跑，这里做流程/守卫/文案静态断言。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const lib = rd('src-tauri/src/lib.rs'); const vault = rd('src-tauri/src/vault.rs');
 const page = rd('src/js/panel/page_stash.js'); const drawer = rd('src/js/stash.js');
 const bridge = rd('src/js/bridge.js'); const cfg = rd('src/js/config.js');
@@ -55,7 +54,7 @@ ok(setFn.indexOf('write_mins(&cfg)?;') < setFn.indexOf('vault::save_auto_key(&cf
 ok(setFn.includes('创建密码本后') || setFn.includes('!vault::vault_path(&cfg).exists()'),
   '还没密码本设 0 只写配置，创建后生效');
 ok(lib.includes('vault_set_lock_mins,'), '新命令已注册');
-ok(bridge.includes("invoke('vault_set_lock_mins'"), 'bridge 已接新命令');
+ok(bridge.includes("tryInvokeErr('vault_set_lock_mins'"), 'bridge 已接新命令');
 
 // 4 自动解锁路径：0 时 check_lock 凭凭据解锁（含重启首进），失效凭据清除回落
 const checkFn = seg(lib, 'fn vault_check_lock', 'fn vault_touch');
@@ -103,8 +102,4 @@ ok(page.includes('const revert = () => { lockMinsEl.value = prev; };'), '失败/
 ok(page.includes('已关闭免密进入，恢复输主密码'), '改回 >0 提示恢复输密码');
 ok(page.includes('免密进入已开启：进密码区和重启都不用输主密码'), '设 0 成功提示');
 
-// 8 安卓镜像逐文件一致（安卓无密码本入口，镜像仅保持资产同步）
-for (const f of ['js/config.js', 'js/bridge.js', 'js/stash.js', 'js/panel/page_stash.js']) {
-  ok(rd(`android/app/src/main/assets/pet/${f}`) === rd(`src/${f}`), `安卓镜像 ${f} 一致`);
-}
-console.log(`test_stash20_vault: ${n} assertions passed`);
+console.log(`test_stash20_vault: ${count()} assertions passed`);

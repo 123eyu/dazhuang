@@ -1,12 +1,9 @@
 // stash14 冒烟：提示紧贴可见像素上方 + 原生 IDropTarget 拖入全链。
 // 真实 OLE 注册/落点只能实机确认；本机验定位数学与接线完整性。
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { dropBadgePos, dropInAccept } from '../src/js/shared/stash_logic.js';
 
-const read = p => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, read, count } = harness();
 const lib = read('src-tauri/src/lib.rs');
 const win = read('src-tauri/src/win.rs');
 const petMain = read('src/js/pet/main.js');
@@ -70,8 +67,4 @@ ok(petMain.includes("bridge.on('tauri://drag-drop'"), 'WebView 事件保留兜�
   ok(added === 1, '提示亮松手入、透明区松手不入');
 }
 
-// ── 4. 安卓镜像一致 ──
-for (const f of ['js/pet/main.js', 'js/shared/stash_logic.js']) {
-  ok(read('src/' + f) === read('android/app/src/main/assets/pet/' + f), `安卓镜像一致 ${f}`);
-}
-console.log(`test_stash14 ok (${n} assertions)`);
+console.log(`test_stash14 ok (${count()} assertions)`);

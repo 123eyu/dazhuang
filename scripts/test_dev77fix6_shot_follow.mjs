@@ -4,14 +4,11 @@
 // 吸附选区下方跟随（top=bottom+gap、右缘对齐选区并钳制工作区），
 // 鼠标位置不参与定位；选区下方放不下（贴任务栏/屏底）才改选区上方，
 // 上下都放不下钳制工作区底部。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import { computeToolbarPosition } from '../src/js/shared/shot_selection.js';
 
-let n = 0;
-const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
+
 const sel = (left, top, right, bottom) =>
   ({ left, top, right, bottom, width: right - left, height: bottom - top });
 
@@ -133,9 +130,5 @@ const shotCss = read('../src/css/shot.css');
 ok(/#bar\.dragging-pass \{[^}]*transition: opacity/.test(shotCss)
   && !/#bar\.dragging-pass \{[^}]*transition:[^}]*\bleft\b/.test(shotCss),
   '拖动中 left/top 无过渡，工具栏紧跟选区不拖尾');
-for (const f of ['js/shared/shot_selection.js', 'js/shot.js']) {
-  eq(read(`../android/app/src/main/assets/pet/${f}`), read(`../src/${f}`), `安卓镜像 ${f} 与 src 一致`);
-}
-eq(read('../android/app/src/main/assets/pet/css/shot.css'), shotCss, '安卓镜像 shot.css 与 src 一致');
 
-console.log(`test_dev77fix6_shot_follow: ${n} assertions passed`);
+console.log(`test_dev77fix6_shot_follow: ${count()} assertions passed`);

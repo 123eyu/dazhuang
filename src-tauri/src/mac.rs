@@ -197,22 +197,33 @@ pub fn lbutton_down() -> bool {
 pub fn set_fx_hwnd(_hwnd: isize) {}
 pub fn set_sock_hwnd(_hwnd: isize) {}
 pub fn set_shot_hwnd(_hwnd: isize) {}
-pub fn is_shot_hwnd(_hwnd: isize) -> bool { false }
 pub fn apply_shot_rect(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
 pub fn bring_topmost_no_activate(_hwnd: isize) {}
 pub fn show_window_no_activate(_hwnd: isize, _topmost: bool, _click_through: bool) {}
 pub fn refresh_window_frame(_hwnd: isize) {}
-pub fn set_pin_topmost(_on: bool) {}
+static PIN_TOPMOST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn set_pin_topmost(on: bool) {
+    PIN_TOPMOST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn pin_topmost() -> bool {
+    PIN_TOPMOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn set_findme_enabled(_on: bool) {}
+pub fn register_aux_topmost(_hwnd: isize) {}
+pub fn unregister_aux_topmost(_hwnd: isize) {}
+pub fn foreground_is_transient() -> bool { false }
 pub fn set_pet_visible(_visible: bool) {}
 pub fn set_pet_dragging(_hwnd: isize, _on: bool) {}
-pub fn set_fullscreen(_on: bool) {}
 pub fn set_dock_target(_pet_hwnd: isize, _target_hwnd: isize) {}
 pub fn clear_dock_targets() {}
 pub fn force_pin_topmost(_hwnd: isize) {}
 pub fn demote_from_topmost(_hwnd: isize) {}
 pub fn rbutton_down() -> bool { false }
 pub fn bring_window_to_front(_hwnd: isize) {}
+pub fn bring_window_to_front_no_show(_hwnd: isize) {}
 pub fn register_pet_hwnd(_hwnd: isize) {}
+pub fn unregister_pet_hwnd(_hwnd: isize) {}
 pub fn known_folder_path(_kind: &str) -> Option<std::path::PathBuf> { None }
 pub fn shutdown_hooks() {}
 pub fn cursor_monitor_rect() -> Option<(i32, i32, i32, i32)> {
@@ -236,4 +247,13 @@ pub fn send_ctrl_v() -> bool { false }
 pub fn z_diag() -> String { String::new() }
 pub fn drag_out_files(_paths: &[std::path::PathBuf]) -> Result<bool, String> {
     Err("macOS 暂不支持拖出，可点条目复制后粘贴".into())
+}
+
+static SHOT_EDITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn set_shot_editing(on: bool) {
+    SHOT_EDITING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn shot_editing() -> bool {
+    SHOT_EDITING.load(std::sync::atomic::Ordering::Relaxed)
 }

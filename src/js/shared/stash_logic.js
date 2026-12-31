@@ -1,5 +1,6 @@
 // 暂存箱纯逻辑（零 DOM 依赖）：上限归一、淘汰、去重、入口分发、抽屉定位。
 // Rust 侧 stash.rs 按同一口径实现存储；这里供前端与回归测试共用。
+import { mapVisibleBox } from './android_crop.js';
 
 export const STASH_TEXT_MAX_DEFAULT = 20;
 export const STASH_IMAGE_MAX_DEFAULT = 10;
@@ -115,13 +116,12 @@ export function visibleAnchorRect({ win = null, lay = null, box = null, unit = 1
   const wy = win && fin(win.y) ? win.y : 0;
   const W = lay && fin(lay.W) && lay.W > 0 ? lay.W : 0;
   const H = lay && fin(lay.H) && lay.H > 0 ? lay.H : 0;
-  if (W && H && box && [box.x, box.y, box.w, box.h].every(fin) && box.w > 0 && box.h > 0) {
-    const baseW = fin(lay.baseW) && lay.baseW > 0 ? lay.baseW : W;
-    const petH = fin(lay.petH) && lay.petH > 0 ? lay.petH : H;
-    const vx = Math.max(0, Math.min(W, (lay.padL || 0) + box.x * baseW));
-    const vy = Math.max(0, Math.min(H, (lay.padT || 0) + (lay.headroom || 0) + box.y * petH));
-    const vw = Math.max(1, Math.min(W - vx, box.w * baseW));
-    const vh = Math.max(1, Math.min(H - vy, box.h * petH));
+  const mapped = (W && H) ? mapVisibleBox(lay, box) : null;
+  if (mapped) {
+    const vx = Math.max(0, Math.min(W, mapped.x));
+    const vy = Math.max(0, Math.min(H, mapped.y));
+    const vw = Math.max(1, Math.min(W - vx, mapped.w));
+    const vh = Math.max(1, Math.min(H - vy, mapped.h));
     return { x: wx + vx * u, y: wy + vy * u, w: vw * u, h: vh * u };
   }
   return { x: wx, y: wy, w: W * u, h: H * u };
@@ -137,8 +137,21 @@ export function drawerBlurShouldClose({ dragging = false, draggingOut = false, d
   return true;
 }
 
-/** 抽屉定位：紧贴锚点（可见像素盒）左右外侧，优先右、不足翻左，钳制工作区。 */
-export function stashDrawerPlacement(pet, drawer, work, gap = 6) {
+/** 抽屉定位（stash33 按入口分流）：source='hotkey' 且有 cursor 时出现在光标右下
+ * （溢出翻左/上，钳制工作区）；其余紧贴锚点左右外侧，优先右、不足翻左。 */
+export function stashDrawerPlacement(pet, drawer, work, gap = 6, source = null, cursor = null) {
+  if (source === 'hotkey' && cursor && Number.isFinite(cursor.x) && Number.isFinite(cursor.y)) {
+    const dw = Math.max(0, drawer.w || 0);
+    const dh = Math.max(0, drawer.h || 0);
+    let x = cursor.x + 12;
+    if (x + dw > work.x + work.w) x = cursor.x - 12 - dw;
+    let y = cursor.y + 12;
+    if (y + dh > work.y + work.h) y = cursor.y - 12 - dh;
+    return {
+      x: Math.round(Math.min(Math.max(work.x, x), Math.max(work.x, work.x + work.w - dw))),
+      y: Math.round(Math.min(Math.max(work.y, y), Math.max(work.y, work.y + work.h - dh))),
+    };
+  }
   const pw = Math.max(0, pet.w || 0);
   const dw = Math.max(0, drawer.w || 0);
   const dh = Math.max(0, drawer.h || 0);
@@ -185,6 +198,15 @@ export function stashTimeLabel(ts, nowMs) {
   const yest = new Date(now); yest.setDate(now.getDate() - 1);
   if (d.toDateString() === yest.toDateString()) return `昨天 ${hh}:${mm}`;
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+/** 条目标题（抽屉/管理页共用）：图片取文件名，文字取正文。 */
+export function stashItemTitle(it) {
+  return it && it.kind === 'image' ? (it.name || '图片') : ((it && it.text) || '');
+}
+/** 条目来源标签（管理页 meta 用）：截图/拖入，其余不标。 */
+export function stashSourceLabel(it) {
+  return it && it.source === 'shot' ? '截图' : it && it.source === 'drop' ? '拖入' : '';
 }
 
 /** 多选状态机（stash9）：selected 为 id 数组（保持可见顺序由调用方渲染），anchor 为 Shift 锚点下标。

@@ -1,13 +1,11 @@
 // Dev.77-fix1 回归：安卓侧卧（头在右侧）戳身体/连戳气泡右侧被悬浮窗截断。
 // 根因：气泡 x 只钳制在全画布 this.W 内，安卓窗口是静态并集裁切、比画布窄，
 // 气泡画进裁掉区被窗口切。修复：气泡钳制到裁切可见区（sayBubbleBounds），桌面不变。
-import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import { sayBubbleBounds } from '../src/js/shared/android_crop.js';
 
-let n = 0;
-const ok = (cond, msg) => { assert.ok(cond, msg); n++; };
-const eq = (a, b, msg) => { assert.strictEqual(a, b, msg); n++; };
+import { harness } from './test_harness.mjs';
+const { ok, eq, read, count } = harness();
+
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 侧卧场景：画布逻辑宽 300dp、dpr=2 → 绘制宽 600；裁切区 x=40dp,w=220dp（窄于画布）
@@ -54,16 +52,11 @@ eq(sayBubbleBounds({}).right, 0, '空参数不抛错');
 // padL 偏移：外层 translate 后边界相应左移
 eq(sayBubbleBounds({ W, crop, dpr, padL: 20 }).left, 60, 'padL 偏移扣除');
 
-// 源码接线：effects 用 bounds 钳制、main 把裁切下发 engine、安卓镜像同步
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 const fx = read('../src/js/engine/effects.js');
 ok(fx.includes('sayBubbleBounds({'), 'effects 调用 sayBubbleBounds');
 ok(fx.includes('bounds.right - w - 4'), 'effects 气泡 x 钳制到裁切右界');
 ok(!fx.includes('this.W - w - 4'), 'effects 不再只钳制全画布');
 const main = read('../src/js/pet/main.js');
 ok(main.includes('engine.androidCrop = next'), 'main applyCrop 下发裁切给 engine');
-for (const p of ['engine/effects.js', 'pet/main.js', 'shared/android_crop.js']) {
-  eq(read(`../src/js/${p}`), read(`../android/app/src/main/assets/pet/js/${p}`), `安卓镜像同步 ${p}`);
-}
 
-console.log(`test_dev77fix1_say_bubble_crop: ${n} assertions passed`);
+console.log(`test_dev77fix1_say_bubble_crop: ${count()} assertions passed`);

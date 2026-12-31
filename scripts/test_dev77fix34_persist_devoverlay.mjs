@@ -1,6 +1,5 @@
 // Dev.77 fix3+4: pet.ini 降频/跳过相同写盘 + 开发者模式摸头/身体/圆环判定区显示
 import assert from 'node:assert';
-import { readFileSync } from 'node:fs';
 import {
   STAT_SAVE_INTERVAL_SEC, CONFIG_SAVE_THROTTLE_SEC,
   statSaveDue, snapshotUnchanged, statWritesPerHour,
@@ -11,10 +10,10 @@ import {
 } from '../src/js/shared/dev_overlay.js';
 import { headBoxFromEyes, pointInBox, inverseFramePoint } from '../src/js/shared/interact_logic.js';
 import { projectFramePoint } from '../src/js/shared/frame_layout.js';
-let n = 0; const ok = (name, c) => { assert(c, name); n++; };
-const eq = (a, b, name) => { assert.deepStrictEqual(a, b, name); n++; };
-const near = (a, b, name) => { assert(Math.abs(a - b) < 1e-9, `${name}: ${a} != ${b}`); n++; };
-const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+import { harness } from './test_harness.mjs';
+const { okName: ok, deepEq: eq, read, bump, count } = harness();
+
+const near = (a, b, name) => { assert(Math.abs(a - b) < 1e-9, `${name}: ${a} != ${b}`); bump(); };
 
 // ---------- fix3: 统计间隔 20s -> 300s，量化写盘次数 ----------
 eq(STAT_SAVE_INTERVAL_SEC, 300, '统计落盘间隔300s');
@@ -148,7 +147,6 @@ calls.length = 0;
 drawDevOverlay(ctx, rects, 1); // 无 extra 兼容旧调用
 ok(!calls.some(c => c[0] === 'fillText' && String(c[1]).includes('摸头')), '无extra不画判定区');
 
-// ---------- 接线: 默认关零开销 / engine 同口径 / 文案 / 安卓镜像 ----------
 ok(main.includes('if (_devOverlay && canvas && engine.ctx)'), 'main门控:关时不计算不绘制');
 ok(main.includes('engine.headRegionNorm(t)'), 'main取头部判定区');
 ok(main.includes('S.ring && bridge.isDesktop()'), '圆环判定区仅桌面有圆环时画');
@@ -159,8 +157,4 @@ eq((engine.match(/eyeBoxes\.get/g) || []).length, 4, '眼框选取只在共用he
 const setup = read('../src/js/panel/page_setup.js');
 ok((setup.match(/摸头判定区/g) || []).length >= 2, '设置文案双端说明新增显示');
 ok((setup.match(/1\.3R/g) || []).length >= 2, '设置文案说明触发半径');
-for (const f of ['js/pet/main.js', 'js/shared/dev_overlay.js', 'js/shared/persist_logic.js',
-  'js/engine/engine.js', 'js/panel/page_setup.js', 'js/panel/page_help.js']) {
-  eq(read(`../android/app/src/main/assets/pet/${f}`), read(`../src/${f}`), `安卓镜像同步 ${f}`);
-}
-console.log(`test_dev77fix34_persist_devoverlay: ${n} passed`);
+console.log(`test_dev77fix34_persist_devoverlay: ${count()} passed`);

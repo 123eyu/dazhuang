@@ -1,10 +1,10 @@
 // 全屏穿透特效层：圆环快捷菜单、纸飞机、废纸团
 // 所有坐标与尺寸都是桌面物理像素（画布后备尺寸 = 虚拟屏幕物理尺寸）
 import { fallbackIconKind, pathIconCacheKey, decodePathIcon } from './shared/ring_icon.js';
+import { bridge } from './bridge.js';
 
 const canvas = document.getElementById('fx');
 const ctx = canvas.getContext('2d');
-const TAURI = window.__TAURI__;
 
 let origin = { x: 0, y: 0 };
 // 分层 scene（M11）：圆环与纸飞机/废纸团互不覆盖，clear 只清指定层；
@@ -68,9 +68,7 @@ function ensurePathIcon(it) {
   };
   // 超时只决定本轮先画矢量兜底；迟到的真图标仍入缓存并触发重绘
   const timeout = new Promise(res => setTimeout(() => res('__timeout__'), 2000));
-  const req = (TAURI && TAURI.core)
-    ? TAURI.core.invoke('get_path_icon', { path: key }).catch(() => null)
-    : Promise.resolve(null);
+  const req = bridge.getPathIcon(key);
   Promise.race([req, timeout]).then(v => {
     if (v === '__timeout__') {
       entry.state = 'failed';
@@ -557,15 +555,9 @@ function apply(payload) {
 async function boot() {
   resize();
   window.addEventListener('resize', () => resize());
-  if (TAURI && TAURI.event) {
-    await TAURI.event.listen('fx-cmd', e => apply(e.payload));
-  }
-  if (TAURI && TAURI.core) {
-    try {
-      const pending = await TAURI.core.invoke('fx_take_pending');
-      if (Array.isArray(pending)) pending.forEach(apply);
-    } catch (_) { /* 忽略 */ }
-  }
+  await bridge.onReady('fx-cmd', apply);
+  const pending = await bridge.fxTakePending();
+  if (Array.isArray(pending)) pending.forEach(apply);
 }
 
 boot().catch(e => console.error(e));

@@ -1,12 +1,11 @@
 // stash5：阈值归位/截图置顶/系统与配置挪位/圆环系统命令白名单/悬停信息窗状态机
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RING_COMMAND_PRESETS, isRingCommandPreset, validateCustomCommandPath, normalizeRingCommand } from '../src/js/shared/ring_command.js';
 import { createHoverInfoState, stepHoverInfo, normalizeHoverSecs, formatRate } from '../src/js/shared/hover_info.js';
 import { fallbackIconKind, shouldFetchPathIcon } from '../src/js/shared/ring_icon.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness } from './test_harness.mjs';
+const { ok, rd, count } = harness();
+
 const cnt = (s, re) => (s.match(re) || []).length;
 const interact = rd('src/js/panel/page_interact.js');
 const setup = rd('src/js/panel/page_setup.js');
@@ -88,7 +87,7 @@ ok(setup.includes('悬停系统信息') && setup.includes('hover-info-secs'), '�
 ok(config.includes('hover_info') && config.includes('hover_info_secs'), 'hover 配置键');
 ok(win.includes('pub fn sysinfo_sample') && win.includes('GetSystemTimes') && win.includes('GetIfTable'), '轻量系统 API 采样');
 ok(lib.includes('async fn sysinfo_open') && lib.includes('sysinfo_sample'), '信息窗 async 建窗防死锁');
-console.log(`test_stash5 ok (${n} assertions)`);
+console.log(`test_stash5 ok (${count()} assertions)`);
 
 // 6 面板/抽屉打开置顶重申（拖拽后偶发落到后面）
 ok(lib.includes('fn schedule_front_reassert'), '延迟重申 helper');
@@ -97,11 +96,11 @@ ok(lib.includes('schedule_front_reassert(app, "stash", true)'), '抽屉打开重
 ok(lib.includes('bring_topmost_to_front'), '抽屉 show 后前台重申');
 ok(win.includes('foreground_is_system_overlay'), '系统浮层让位不抢盖');
 ok(lib.indexOf('schedule_front_reassert(&app, "panel"') > lib.indexOf('bring_window_to_front'), '重申在首次 bring_to_front 之后');
-console.log(`test_stash5 front ok (${n} assertions)`);
+console.log(`test_stash5 front ok (${count()} assertions)`);
 
 // 7 Z 序审计 P1：辅助置顶窗守护豁免 + 助手/恢复重申
 ok((lib.match(/register_aux_topmost\(hwnd\.0 as isize\)/g) || []).length >= 3, 'pin/stash/sysinfo 注册辅助置顶');
 ok(win.includes('fn relift_aux_topmost()'), '守护抬升后重抬辅助窗');
-ok((win.match(/relift_aux_topmost\(\);/g) || []).length >= 3, '三条抬升路径都重抬辅助窗');
+ok((win.match(/relift_pet_overlays\(\);/g) || []).length >= 2 && (win.match(/relift_aux_topmost\(\);/g) || []).length >= 2, '三条抬升路径都重抬辅助窗（两路经 relift_pet_overlays、一路预览直调 relift_aux_topmost）');
 ok(lib.includes('schedule_front_reassert(&app, "calibrator", false)'), '角色助手打开重申');
-console.log(`test_stash5 zorder ok (${n} assertions)`);
+console.log(`test_stash5 zorder ok (${count()} assertions)`);

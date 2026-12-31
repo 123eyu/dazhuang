@@ -8,14 +8,12 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.WebViewAssetLoader
 
 /**
  * 独立设置页 Activity（安卓端长按桌宠或点托盘都跳到这里）：
  * - 全屏 WebView 加载 panel.html，所有配置读写与悬浮窗共用 SharedPreferences
  * - Activity 天然支持返回手势/物理返回键，不会像悬浮窗全屏那样锁死整个屏幕
- * - 打开时通知 Service 隐藏悬浮桌宠，关闭时还原
+ * - 打开期间悬浮桌宠保持可见可拖动，方便实时预览（stash32 删恒假的隐藏路径）
  */
 class PanelActivity : Activity() {
     private lateinit var web: WebView
@@ -27,17 +25,7 @@ class PanelActivity : Activity() {
         // 防止 Activity 被系统回收重建后 WebView 自己处理 savedInstanceState 报错
         WebView.setWebContentsDebuggingEnabled(false)
 
-        web = WebView(this).apply {
-            setBackgroundColor(Color.WHITE)
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = true
-                mediaPlaybackRequiresUserGesture = false
-                // 让 WebView 里的点击不会触发 Activity 的返回栈错误
-                builtInZoomControls = false
-            }
-        }
+        web = WebView(this).apply { configurePetWebView(Color.WHITE) }
 
         // PetBridge 里 closePanel() 调用这个 lambda 会 finish Activity
         val bridge = PetBridge(
@@ -65,23 +53,7 @@ class PanelActivity : Activity() {
         bridgeRef = bridge
         web.addJavascriptInterface(bridge, "PetBridge")
 
-        val loader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/petchar/", WebViewAssetLoader.InternalStoragePathHandler(this, CharacterStore.charactersDir(this)))
-            .build()
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: android.webkit.WebResourceRequest
-            ): Boolean = request.url.host != "appassets.androidplatform.net"
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: android.webkit.WebResourceRequest
-            ): android.webkit.WebResourceResponse? {
-                return loader.shouldInterceptRequest(request.url)
-            }
-        }
+        web.webViewClient = petAssetWebViewClient(this)
 
         setContentView(web)
         // 设为可接收键盘焦点，否则输入框打不开软键盘

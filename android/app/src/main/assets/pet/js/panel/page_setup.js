@@ -1,6 +1,6 @@
 // 设置面板：系统设置、快捷键与自动更新
 import { bridge } from '../bridge.js';
-import { PS, esc, openModalDialog, setUpdateStatus, setUpdateBusy, handleDownloadDone, cancelHotkeyCapture, toast, scheduleSave, normalizeHotkey, save, bindSwitches , switchHtml } from './store.js';
+import { PS, esc, openModalDialog, setUpdateStatus, setUpdateBusy, handleDownloadDone, toast, scheduleSave, save, bindHotkeyCapture, bindSwitches , switchHtml } from './store.js';
 import { openHelpModal } from './page_help.js';
 
 // ---------------- 设置 ----------------
@@ -273,47 +273,12 @@ export function renderSetup() {
           setUpdateBusy(false);
         }
       });
-      const hk = scope.querySelector('#hotkey');
-      const cap = scope.querySelector('#hotkey-cap');
-      if (hk && cap) cap.addEventListener('click', () => {
-        cancelHotkeyCapture();
-        PS.captureHotkey = true;
-        cap.textContent = '请按组合键…';
-        const onKey = async e => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (e.key === 'Escape') {
-            cancelHotkeyCapture();
-            cap.textContent = '修改';
-            return;
-          }
-          const { mods, name } = normalizeHotkey(e);
-          if (!name) return;
-          if (!mods.length) {
-            toast('请至少包含一个修饰键');
-            return;
-          }
-          const accel = [...mods, name].join('+');
-          if (accel === PS.cfg.pet.shot_key || accel === PS.cfg.pet.stash_key) {
-            toast('与截图快捷键相同，请换一个组合');
-            return;
-          }
-          cancelHotkeyCapture();
-          cap.textContent = '修改';
-          const prev = PS.cfg.pet.hide_key;
-          const ok = await bridge.registerHotkey(accel);
-          if (!ok) {
-            hk.value = prev;
-            toast('快捷键注册失败，可能已被系统或其它软件占用');
-            return;
-          }
-          hk.value = accel;
-          PS.cfg.pet.hide_key = accel;
-          save();
-          toast('快捷键已更新：' + accel);
-        };
-        PS.hotkeyHandler = onKey;
-        document.addEventListener('keydown', onKey, true);
+      bindHotkeyCapture({
+        cap: scope.querySelector('#hotkey-cap'), input: scope.querySelector('#hotkey'),
+        petKey: 'hide_key', conflictKeys: ['shot_key', 'stash_key'],
+        conflictMsg: '与截图快捷键相同，请换一个组合',
+        register: accel => bridge.registerHotkey(accel),
+        successLabel: '快捷键已更新：',
       });
     }
   };

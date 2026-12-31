@@ -7,8 +7,9 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::zorder_logic::{
-    classify_above, is_z_exempt_class, is_z_yield_class, is_z_yield_overlay_class, summarize_above, z_decision,
-    AboveKind, ZAction, ZState,
+    is_fullscreen_style, is_native_menu_class, is_shell_class, is_taskbar_or_preview_class,
+    is_taskbar_preview_class, is_z_exempt_class, is_z_overlay_exempt_class, is_z_yield_class,
+    is_z_yield_overlay_class,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -628,7 +629,6 @@ const DWMWA_CLOAKED: u32 = 14;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
-const WS_POPUP: i32 = 0x8000_0000u32 as i32;
 const WS_CAPTION: i32 = 0x00C00000;
 const WS_THICKFRAME: i32 = 0x0004_0000;
 const WS_EX_TOPMOST: i32 = 0x0000_0008;
@@ -644,7 +644,6 @@ const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 const GW_HWNDNEXT: u32 = 2;
 const GW_HWNDPREV: u32 = 3;
-const GW_OWNER: u32 = 4;
 
 const HWND_TOP: isize = 0;
 const HWND_TOPMOST: isize = -1;
@@ -669,6 +668,7 @@ const MAPVK_VSC_TO_VK_EX: u32 = 3;
 #[derive(Clone, Copy)]
 struct KeyEvent {
     vk: u32,
+    down: bool,
     scan: u32,
     flags: u32,
     shift: bool,
@@ -697,8 +697,8 @@ static PET_HWNDS: OnceLock<std::sync::Mutex<Vec<isize>>> = OnceLock::new();
 static FX_HWND: AtomicIsize = AtomicIsize::new(0);
 static SOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHOT_HWND: AtomicIsize = AtomicIsize::new(0);
-/// 截图编辑进行中（stash17）：spawn_follow 据此真跳过（fg 判定拿不到自家窗，
-/// stash16 的 is_shot_hwnd 跳过是死代码）；桌宠保持在编辑窗之上可见。
+/// 截图编辑进行中（stash17）：spawn_follow 据此整轮跳过（fg 判定排除
+/// 自家窗）；桌宠保持在编辑窗之上可见。
 static SHOT_EDITING: AtomicBool = AtomicBool::new(false);
 /// 钉图/暂存抽屉/系统信息窗等辅助置顶窗：桌宠守护抬升后必须把它们重新抬回桌宠之上，
 /// 否则守护一抬桌宠就把它们盖住（stash5 Z 序审计 P1）。
@@ -706,26 +706,44 @@ static AUX_TOPMOST: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::ne
 pub fn register_aux_topmost(hwnd: isize) {
     if hwnd == 0 { return; }
     if let Ok(mut v) = AUX_TOPMOST.lock() {
-        v.retain(|&h| h != hwnd && unsafe { IsWindow(h) } != 0);
+        // stash27：只留本进程仍存活的句柄。钉图窗反复创建/销毁，旧句柄
+        // 被系统回收给别的窗口后，relift 会把那个窗口反复抬到桌宠之上，
+        // 桌宠再也置不了顶（与 stash26 副宠句柄同类）。
+        v.retain(|&h| h != hwnd && unsafe { IsWindow(h) } != 0 && ours(h));
         v.push(hwnd);
     }
 }
+/// 辅助窗销毁时注销（stash27，钉图关闭/Alt+F4 路径调用）
+pub fn unregister_aux_topmost(hwnd: isize) {
+    if hwnd == 0 { return; }
+    if let Ok(mut v) = AUX_TOPMOST.lock() {
+        v.retain(|&h| h != hwnd);
+    }
+}
 fn relift_aux_topmost() {
-    let list: Vec<isize> = AUX_TOPMOST.lock().map(|v| v.clone()).unwrap_or_default();
+    // stash27：抬升前逐个验明正身并剪掉失效/被回收的句柄，绝不抬别人
+    let list: Vec<isize> = {
+        let Ok(mut v) = AUX_TOPMOST.lock() else { return };
+        v.retain(|&h| h != 0 && unsafe { IsWindow(h) } != 0 && ours(h));
+        v.clone()
+    };
     for h in list {
-        if h != 0 && unsafe { IsWindow(h) } != 0 && unsafe { IsWindowVisible(h) } != 0 {
+        if unsafe { IsWindowVisible(h) } != 0 {
             sync_window_topmost(h);
         }
     }
 }
 static TASKBAR_GUARD: AtomicBool = AtomicBool::new(true);
 static TASKBAR_RECHECK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// stash30：复检冷却。不停点击（输入框/内容/桌宠）前台事件连发，
+/// 每击都排 16/40/70ms 三轮重申抬升，透明窗反复 SetWindowPos 重组
+/// 合成 = 一闪一闪。250ms 内只排一轮，层级靠事件当下 ensure+本轮复检。
+static TASKBAR_RECHECK_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static PIN_TOPMOST: AtomicBool = AtomicBool::new(false);
 static PET_VISIBLE: AtomicBool = AtomicBool::new(false);
 static PET_DRAGGING: AtomicBool = AtomicBool::new(false);
 /// 暂存 OLE 拖出进行中（stash10）：期间守护抬升走保层路径，不让桌宠被目标窗压到底层
 static DRAG_OUT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOCK_TARGETS: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, isize>>> =
     OnceLock::new();
 static Z_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -734,41 +752,29 @@ static Z_LAST_RAISE: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, 
     OnceLock::new();
 /// 键盘/剪贴板采集开关下沉到 Rust：关掉或桌宠隐藏时钩子真正卸载，不拦截/不上报
 static KEY_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 双击 Ctrl 找我（stash31）：只报 Ctrl down/up 与组合 cancel，不记其他键
+static FINDME_ENABLED: AtomicBool = AtomicBool::new(true);
 static CLIP_ENABLED: AtomicBool = AtomicBool::new(true);
-/// 暂存箱自动入箱配置（apply_switches 下沉）：worker 按分项门控，存储走 crate::stash
-static STASH_ON: AtomicBool = AtomicBool::new(true);
-static STASH_TEXT_ON: AtomicBool = AtomicBool::new(true);
-static STASH_IMAGE_ON: AtomicBool = AtomicBool::new(true);
-static STASH_TEXT_MAX: AtomicU64 = AtomicU64::new(crate::stash::TEXT_MAX_DEFAULT);
-static STASH_IMAGE_MAX: AtomicU64 = AtomicU64::new(crate::stash::IMAGE_MAX_DEFAULT);
-static STASH_CFG_PATH: OnceLock<std::sync::Mutex<PathBuf>> = OnceLock::new();
-
-pub fn set_stash_config(on: bool, text: bool, image: bool, text_max: u64, image_max: u64, cfg_path: PathBuf) {
-    STASH_ON.store(on, Ordering::SeqCst);
-    STASH_TEXT_ON.store(text, Ordering::SeqCst);
-    STASH_IMAGE_ON.store(image, Ordering::SeqCst);
-    STASH_TEXT_MAX.store(text_max, Ordering::SeqCst);
-    STASH_IMAGE_MAX.store(image_max, Ordering::SeqCst);
-    let slot = STASH_CFG_PATH.get_or_init(|| std::sync::Mutex::new(PathBuf::new()));
-    if let Ok(mut g) = slot.lock() {
-        *g = cfg_path;
-    }
-}
-
-fn stash_cfg_path() -> Option<PathBuf> {
-    STASH_CFG_PATH
-        .get()
-        .and_then(|m| m.lock().ok())
-        .map(|g| g.clone())
-        .filter(|p| !p.as_os_str().is_empty())
-}
 static MOD_SHIFT: AtomicBool = AtomicBool::new(false);
 static MOD_CTRL: AtomicBool = AtomicBool::new(false);
 static MOD_ALT: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn key_hook_wanted() -> bool {
-    KEY_ENABLED.load(Ordering::SeqCst) && PET_VISIBLE.load(Ordering::SeqCst)
+    (KEY_ENABLED.load(Ordering::SeqCst) || FINDME_ENABLED.load(Ordering::SeqCst))
+        && PET_VISIBLE.load(Ordering::SeqCst)
+}
+
+pub fn set_findme_enabled(on: bool) {
+    let prev = FINDME_ENABLED.swap(on, Ordering::SeqCst);
+    if prev != on {
+        let tid = KEY_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_APP_TOGGLE_HOOK, if key_hook_wanted() { 1 } else { 0 }, 0);
+            }
+        }
+    }
 }
 
 pub fn set_key_enabled(on: bool) {
@@ -840,9 +846,14 @@ pub fn taskbar_guard() -> bool {
     TASKBAR_GUARD.load(Ordering::Relaxed)
 }
 
-/// 全屏置顶开关（pet.ini: pin_topmost）
+/// 全屏置顶开关（pet.ini: pin_topmost）。状态单源在此（stash32 删
+/// AppState 双写），lib 侧读 pin_topmost()、apply_switches 写这里。
 pub fn set_pin_topmost(on: bool) {
     PIN_TOPMOST.store(on, Ordering::Relaxed);
+}
+
+pub fn pin_topmost() -> bool {
+    PIN_TOPMOST.load(Ordering::Relaxed)
 }
 
 /// 标记当前是否有桌宠正在被拖拽；非全屏置顶模式下开始拖拽时将其抬到普通窗口层顶部（不抢 TOPMOST）
@@ -857,10 +868,6 @@ pub fn set_pet_dragging(pet_hwnd: isize, on: bool) {
             }
         }
     }
-}
-
-pub fn set_fullscreen(on: bool) {
-    FULLSCREEN_ACTIVE.store(on, Ordering::Relaxed);
 }
 
 pub fn set_dock_target(pet_hwnd: isize, target_hwnd: isize) {
@@ -902,12 +909,37 @@ pub fn register_pet_hwnd(hwnd: isize) {
         if !v.contains(&hwnd) {
             v.push(hwnd);
         }
-        v.retain(|&h| unsafe { IsWindow(h) } != 0);
+        v.retain(|&h| unsafe { IsWindow(h) } != 0 && ours(h));
+    }
+}
+
+/// 副宠销毁时注销句柄（stash26）：旧实现只增不删，销毁的 HWND 被系统
+/// 回收给别的窗口后，守护会把那个窗口当桌宠抬升/豁免，主宠层级被搅乱。
+pub fn unregister_pet_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Some(list) = PET_HWNDS.get() {
+        if let Ok(mut v) = list.lock() {
+            v.retain(|&h| h != hwnd);
+        }
+    }
+    // stash29：主宠句柄注销时清 PET_HWND，防回收后 live_pet_hwnds/is_pet_hwnd
+    // 把陌生窗口当主宠（ours 校验之外的第二道）
+    if PET_HWND.load(Ordering::Relaxed) == hwnd {
+        PET_HWND.store(0, Ordering::Relaxed);
+    }
+    set_dock_target(hwnd, 0);
+    if let Some(map) = Z_LAST_RAISE.get() {
+        if let Ok(mut m) = map.lock() {
+            m.remove(&hwnd);
+        }
     }
 }
 
 fn is_pet_hwnd(hwnd: isize) -> bool {
-    if hwnd == 0 {
+    // stash27：句柄被回收给别的进程后不再认作桌宠，防守护豁免/抬错窗口
+    if hwnd == 0 || !ours(hwnd) {
         return false;
     }
     if hwnd == PET_HWND.load(Ordering::Relaxed) {
@@ -940,17 +972,6 @@ fn ours(hwnd: isize) -> bool {
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     pid == unsafe { GetCurrentProcessId() }
 }
-
-const SHELL_CLASS: [&str; 8] = [
-    "Progman",
-    "WorkerW",
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-    "Windows.UI.Core.CoreWindow",
-    "TopLevelWindowForOverflowXamlIsland",
-    "XamlExplorerHostIslandWindow",
-    "PetWndClass",
-];
 
 fn visual_rect(hwnd: isize) -> Option<Rect> {
     let mut r = Rect::default();
@@ -997,7 +1018,7 @@ fn valid_target_rect(hwnd: isize) -> Option<Rect> {
         return None;
     }
     let cls = class_of(hwnd);
-    if SHELL_CLASS.contains(&cls.as_str()) {
+    if is_shell_class(&cls) {
         return None;
     }
     let r = visual_rect(hwnd)?;
@@ -1054,15 +1075,20 @@ pub fn foreground_info() -> Option<ForegroundInfo> {
     // 旧实现在任务栏不是自动隐藏时只要铺满屏幕就算全屏，
     // 某些最大化窗口（无边框 IDE / 播放器暖场页）会被误判，
     // 桌宠随即被自动隐藏，用户看到的就是「大壮莫名其妙不见了」
-    let auto_hide_tb = (wa.left - m.left).abs() <= 2
-        && (wa.top - m.top).abs() <= 2
-        && (wa.right - m.right).abs() <= 2
-        && (wa.bottom - m.bottom).abs() <= 2;
+    let _ = wa;
     let is_fullscreen = if covers {
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-        let zoomed_frame =
-            auto_hide_tb && unsafe { IsZoomed(hwnd) } != 0 && (style & WS_THICKFRAME) != 0;
-        (style & WS_CAPTION) != WS_CAPTION && !zoomed_frame
+        // stash27：最大化（IsZoomed）一律不是全屏，与扫描版同口径。
+        // 自定义标题栏应用最大化铺满屏（无 thickframe/任务栏非自动隐藏）
+        // 旧判定误判全屏：前台桌宠被隐藏/让位、后台永久沉底。
+        // 无边框全屏游戏通常不带 WS_MAXIMIZE，不受影响。
+        // stash30：HTML5 全屏保留 WS_MAXIMIZE 但无标题栏/粗边框，认全屏
+        is_fullscreen_style(
+            true,
+            (style & WS_CAPTION) == WS_CAPTION,
+            (style & WS_THICKFRAME) != 0,
+            unsafe { IsZoomed(hwnd) } != 0,
+        )
     } else {
         false
     };
@@ -1185,11 +1211,86 @@ pub fn apply_shot_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-fn sync_window_topmost(hwnd: isize) {
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+/// Windows 层级唯一写入口（stash32）：运行时置顶/撤置顶只走 win 路径，
+/// 不再与 Tauri set_always_on_top 双写同一 exstyle（标志与真实状态不一致）。
+/// 建窗 builder 的 always_on_top 只定初始层级，之后归这里与守护管。
+pub fn set_window_topmost(hwnd: isize, on: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        SetWindowPos(hwnd, if on { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, flags);
+    }
+}
+
+/// 抬到 TOPMOST 层（不移动/不改大小/不抢 owner 序），extra 叠加标志。
+fn raise_topmost(hwnd: isize, extra_flags: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | extra_flags;
     unsafe {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
+}
+
+/// 沿 Z 序链扫描（first 起、cmd 方向、最多 max 步），回调返回 false 提前停。
+fn scan_z(first: isize, cmd: u32, max: usize, mut f: impl FnMut(isize) -> bool) {
+    let mut cur = first;
+    let mut steps = 0;
+    while cur != 0 && steps < max {
+        if !f(cur) {
+            break;
+        }
+        cur = unsafe { GetWindow(cur, cmd) };
+        steps += 1;
+    }
+}
+
+/// 扫描 hwnd 上方的窗口（GW_HWNDPREV 链）。
+fn scan_above(hwnd: isize, max: usize, f: impl FnMut(isize) -> bool) {
+    scan_z(unsafe { GetWindow(hwnd, GW_HWNDPREV) }, GW_HWNDPREV, max, f);
+}
+
+/// 从 from 沿 cmd 方向跳过满足 skip 的窗口，返回第一个不跳的（或 0）。
+fn skip_z(from: isize, cmd: u32, max: usize, skip: impl Fn(isize) -> bool) -> isize {
+    let mut cur = unsafe { GetWindow(from, cmd) };
+    let mut steps = 0;
+    while cur != 0 && skip(cur) && steps < max {
+        cur = unsafe { GetWindow(cur, cmd) };
+        steps += 1;
+    }
+    cur
+}
+
+/// Z 序节流共用单调时钟（毫秒，+1 避开 0 初值）。
+fn z_now_ms() -> u64 {
+    Z_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn sync_window_topmost(hwnd: isize) {
+    // stash30 幂等：已 TOPMOST 且上方无普通窗压住时不重申，
+    // 连点触发的 relift 反复 SetWindowPos 会让透明辅助窗闪烁。
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+    if (ex & WS_EX_TOPMOST) != 0 {
+        let mut clear = true;
+        scan_above(hwnd, 32, |next| {
+            // 上方有自家窗（桌宠刚抬过辅助窗）或普通窗压住都要重抬；
+            // 只剩系统 TOPMOST 浮层在上时才算已居首可跳过
+            if unsafe { IsWindowVisible(next) } != 0
+                && (ours(next)
+                    || (unsafe { GetWindowLongW(next, GWL_EXSTYLE) } & WS_EX_TOPMOST) == 0) {
+                clear = false;
+                return false;
+            }
+            true
+        });
+        if clear {
+            return;
+        }
+    }
+    raise_topmost(hwnd, SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 /// 刷新 Win32 窗口样式与命中测试缓存（配合 Tauri set_ignore_cursor_events 使用，不私自改写 GWL_EXSTYLE）
@@ -1213,36 +1314,6 @@ pub fn refresh_window_frame(hwnd: isize) {
                 | SWP_ASYNCWINDOWPOS,
         );
     }
-}
-
-fn is_taskbar_or_preview_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "TaskListThumbnailWnd"
-            | "TaskListOverlayWnd"
-    )
-}
-
-#[allow(dead_code)] // stash23 置顶路径不再豁免浮层，保留供普通口径参考
-fn is_z_overlay_exempt_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "Progman"
-            | "WorkerW"
-            | "IME"
-            | "MSCTFIME UI"
-            | "tooltips_class32"
-            | "Windows.UI.Core.CoreWindow"
-            | "ApplicationFrameInputSinkWindow"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "NotifyIconOverflowWindow"
-            | "Xaml_WindowedPopupClass"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "XamlExplorerHostIslandWindow"
-    )
 }
 
 fn rects_intersect(a: &Rect, b: &Rect) -> bool {
@@ -1275,64 +1346,85 @@ fn live_pet_hwnds() -> Vec<isize> {
     if main != 0 && !out.contains(&main) {
         out.insert(0, main);
     }
-    out.retain(|&h| h != 0 && unsafe { IsWindow(h) } != 0);
+    out.retain(|&h| h != 0 && unsafe { IsWindow(h) } != 0 && ours(h));
     out
 }
 
-/// 把非置顶的设置面板拉到普通应用最前并尝试激活焦点，同时不遮挡置顶桌宠
-pub fn bring_window_to_front(hwnd: isize) {
+/// 把目标线程与前台线程 AttachThreadInput 后带前台（绕前台锁）。
+/// 返回 (fg_tid, target_tid, 是否已 attach)，调用方负责 detach。
+unsafe fn attach_fg_thread(hwnd: isize) -> (u32, u32, bool) {
+    let fg = GetForegroundWindow();
+    let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+    let fg_tid = if fg != 0 {
+        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+    } else {
+        0
+    };
+    let attached = fg != 0
+        && fg != hwnd
+        && fg_tid != 0
+        && target_tid != 0
+        && fg_tid != target_tid
+        && IsHungAppWindow(fg) == 0
+        && AttachThreadInput(fg_tid, target_tid, 1) != 0;
+    (fg_tid, target_tid, attached)
+}
+
+unsafe fn set_foreground_attached(hwnd: isize) {
+    let (fg_tid, target_tid, attached) = attach_fg_thread(hwnd);
+    SetForegroundWindow(hwnd);
+    if attached {
+        AttachThreadInput(fg_tid, target_tid, 0);
+    }
+}
+
+/// 把非置顶的设置面板/校准器拉到普通应用最前并尝试激活焦点，同时不遮挡置顶桌宠。
+/// show=true（首次打开）：带 SWP_SHOWWINDOW、最小化先 SW_RESTORE；
+/// show=false（stash29 延迟重申）：入口与抬层后各查一次可见/最小化，
+/// flags 不带 SHOWWINDOW、不做 SW_RESTORE，竞态下最多抬层级，
+/// 绝不复活检查-执行之间被用户最小化/隐藏的窗口。
+fn bring_window_to_front_ex(hwnd: isize, show: bool) {
     if hwnd == 0 {
         return;
     }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
     unsafe {
+        if !show && (IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0) {
+            return;
+        }
         // 面板已打开但被最小化时 show/SetWindowPos 不恢复，必须先 SW_RESTORE
-        if IsIconic(hwnd) != 0 {
+        if show && IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+            | if show { SWP_SHOWWINDOW } else { 0 };
         // 先瞬时放进 TOPMOST 再撤回 NOTOPMOST：能干净地越过全屏/普通窗口 Z 序，
         // 同时保证设置页本身不留 TOPMOST，让桌宠依然盖在设置页与任务栏之上
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_NOACTIVATE);
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-        let fg = GetForegroundWindow();
-        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-        let fg_tid = if fg != 0 {
-            GetWindowThreadProcessId(fg, std::ptr::null_mut())
-        } else {
-            0
-        };
-        if fg != 0 && fg != hwnd && fg_tid != 0 && target_tid != 0 && fg_tid != target_tid && IsHungAppWindow(fg) == 0 {
-            let attached = AttachThreadInput(fg_tid, target_tid, 1) != 0;
-            SetForegroundWindow(hwnd);
-            if attached {
-                AttachThreadInput(fg_tid, target_tid, 0);
-            }
-        } else {
-            SetForegroundWindow(hwnd);
+        if !show && (IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0) {
+            return;
         }
+        set_foreground_attached(hwnd);
     }
-    let pin = PIN_TOPMOST.load(Ordering::Relaxed);
-    if pin {
+    if PIN_TOPMOST.load(Ordering::Relaxed) {
         for pet in live_pet_hwnds() {
-            ensure_pin_topmost(pet, None);
+            ensure_pin_topmost(pet);
         }
     }
 }
 
+pub fn bring_window_to_front(hwnd: isize) {
+    bring_window_to_front_ex(hwnd, true);
+}
+
+pub fn bring_window_to_front_no_show(hwnd: isize) {
+    bring_window_to_front_ex(hwnd, false);
+}
+
 /// 前台是开始菜单/搜索/任务栏预览等系统浮层时，延迟重申不得抢盖（让位规则不变）
 pub fn foreground_is_system_overlay() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg == 0 { return false; }
-        let mut buf = [0u16; 256];
-        let n = GetClassNameW(fg, buf.as_mut_ptr(), 256);
-        if n <= 0 { return false; }
-        let cls = String::from_utf16_lossy(&buf[..n as usize]);
-        matches!(cls.as_str(),
-            "Windows.UI.Core.CoreWindow" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow"
-            | "NotifyIconOverflowWindow" | "TaskListThumbnailWnd")
-    }
+    let fg = unsafe { GetForegroundWindow() };
+    fg != 0 && is_z_yield_class(&class_of(fg))
 }
 pub fn foreground_hwnd() -> isize { unsafe { GetForegroundWindow() } }
 
@@ -1359,12 +1451,6 @@ pub fn set_shot_hwnd(hwnd: isize) {
     SHOT_HWND.store(hwnd, Ordering::Relaxed);
 }
 
-/// 前台窗是否为自家截图编辑窗：它铺满虚拟屏幕、无标题栏，会被误判
-/// 全屏前台程序，触发桌宠自动隐藏/吸附跟随，截图保持中途丢失（stash16）。
-pub fn is_shot_hwnd(hwnd: isize) -> bool {
-    hwnd != 0 && hwnd == SHOT_HWND.load(Ordering::Relaxed)
-}
-
 pub fn set_shot_editing(on: bool) {
     SHOT_EDITING.store(on, Ordering::SeqCst);
 }
@@ -1373,24 +1459,15 @@ pub fn shot_editing() -> bool {
     SHOT_EDITING.load(Ordering::SeqCst)
 }
 
-/// 延迟重申专用：只抬 TOPMOST 层级，不带 SHOWWINDOW，绝不复活已隐藏窗口。
+/// 延迟重申专用：只抬 TOPMOST 层级，不带 SHOWWINDOW 绝不复活已隐藏
+/// 窗口，SWP_NOACTIVATE 不激活/抢前台（sysinfo 不抢焦点口径）。
 pub fn reassert_topmost_no_show(hwnd: isize) {
-    if hwnd == 0 { return; }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
-    unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        SetForegroundWindow(hwnd);
-    }
+    raise_topmost(hwnd, SWP_NOACTIVATE);
 }
 
+/// 同 reassert_topmost_no_show，异步投递版（打开抽屉/钉图等即时抬升）。
 pub fn bring_topmost_no_activate(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-    unsafe {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-    }
+    raise_topmost(hwnd, SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 /// 以不抢焦点/不激活的方式显示窗口，并按需附加穿透样式（飞袜等覆盖窗避免触发 panel blur）
@@ -1421,28 +1498,137 @@ pub fn show_window_no_activate(hwnd: isize, topmost: bool, click_through: bool) 
 }
 
 fn is_pet_overlay_hwnd(hwnd: isize) -> bool {
+    // stash27：fx/sock/shot 句柄销毁后被回收时 ours() 挡住，不再豁免别人
     hwnd != 0
+        && ours(hwnd)
         && (is_pet_hwnd(hwnd)
             || hwnd == FX_HWND.load(Ordering::Relaxed)
             || hwnd == SOCK_HWND.load(Ordering::Relaxed)
             || hwnd == SHOT_HWND.load(Ordering::Relaxed))
 }
 
-fn is_pet_monitor_fullscreen(pet_hwnd: isize) -> bool {
-    if !FULLSCREEN_ACTIVE.load(Ordering::Relaxed) {
-        return false;
-    }
+/// 前台全屏窗句柄（与桌宠所在显示器有交叠才算同屏，跨屏全屏也算）。
+/// 直接查前台真相（foreground_info 单源判定），不依赖 spawn_follow
+/// 150/400ms 才更新的事件标志——前台切到全屏游戏的事件先到、标志未
+/// 置位时 force 会把桌宠抬到游戏之上且永不降层（被动让位粘住）。
+fn fullscreen_fg_for_pet(pet_hwnd: isize) -> isize {
     let Some(fg) = foreground_info() else {
-        return false;
+        return 0;
     };
     if !fg.is_fullscreen || fg.id == 0 {
-        return false;
+        return 0;
     }
     unsafe {
         let pm = MonitorFromWindow(pet_hwnd, MONITOR_DEFAULTTONEAREST);
-        let fm = MonitorFromWindow(fg.id as isize, MONITOR_DEFAULTTONEAREST);
-        pm != 0 && pm == fm
+        if pm == 0 {
+            return 0;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(pm, &mut mi) == 0 {
+            return 0;
+        }
+        let mr = mi.rc_monitor;
+        let (fx, fy, fw, fh) = fg.rect;
+        let overlap = fx < mr.right as f64
+            && fx + fw > mr.left as f64
+            && fy < mr.bottom as f64
+            && fy + fh > mr.top as f64;
+        if overlap {
+            fg.id as isize
+        } else {
+            0
+        }
     }
+}
+
+fn is_pet_monitor_fullscreen(pet_hwnd: isize) -> bool {
+    fullscreen_fg_for_pet(pet_hwnd) != 0
+}
+
+/// 把桌宠降到 fg 正下方（已在它下方则零调用防巡检刷屏）。
+fn yield_below_hwnd(pet_hwnd: isize, fg: isize) {
+    if fg == 0 || fg == pet_hwnd {
+        return;
+    }
+    let mut already_below = false;
+    scan_above(pet_hwnd, 256, |cur| {
+        already_below = cur == fg;
+        !already_below
+    });
+    if already_below {
+        return;
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    unsafe {
+        // 插到 fg 正下方（insert_after=fg 即低于 fg），同时撤 TOPMOST
+        SetWindowPos(pet_hwnd, fg, 0, 0, 0, 0, flags);
+    }
+}
+
+/// stash31：全屏让位门（回退 LOWERTOP 口径 + kaiwen 全屏让位）。
+/// 只认同步查到的前台真全屏：降到它正下方并 return。stash29 的
+/// 「标志+临时浮层保持让位」已删——标志一旦粘住（网页全屏后），
+/// 点普通窗口/开小浮层都会被降到旧全屏窗正下方 = 跑到最下方，
+/// 过会儿巡检抬回、再点又沉，正是 kaiwen stash30 实机现象。
+/// 全屏中开开始菜单：前台变菜单、同步判定无全屏，守护按菜单让位
+/// 不抬升（ensure_pin 的 #32768/豁免类、ensure_above 的 menu_above），
+/// 不会反抬盖游戏；菜单关后前台回全屏，下一轮重新让位。
+fn yield_below_fullscreen(pet_hwnd: isize) -> bool {
+    let fg = fullscreen_fg_for_pet(pet_hwnd);
+    if fg != 0 {
+        yield_below_hwnd(pet_hwnd, fg);
+        return true;
+    }
+    false
+}
+
+/// stash27：前台是临时浮层（开始菜单/搜索/任务视图/自家面板/小候选窗）
+/// 时全屏状态保持不变，spawn_follow 不得误报退出全屏。桌面/任务栏本体
+/// 不算临时浮层——退出游戏到桌面必须能清标志。
+pub fn foreground_is_transient() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 {
+            return false;
+        }
+        if ours(fg) {
+            return true;
+        }
+        if is_z_yield_overlay_class(&class_of(fg)) {
+            return true;
+        }
+        // 输入法候选等小窗抢前台不算退出全屏（与 valid_target_rect 同阈值）
+        if let Some(r) = visual_rect(fg) {
+            if r.right - r.left < 200 || r.bottom - r.top < 120 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 桌宠抬升后把特效层（圆环菜单）/飞袜层与辅助置顶窗重新抬回桌宠之上。
+/// stash17: 截图编辑窗不在内——编辑期间桌宠要在编辑窗之上保持拍照
+/// 动作可见，否则切了动作也被不透明全屏编辑窗盖住。
+fn relift_pet_overlays() {
+    for overlay in [
+        SOCK_HWND.load(Ordering::Relaxed),
+        FX_HWND.load(Ordering::Relaxed),
+    ] {
+        if overlay != 0
+            && ours(overlay)
+            && unsafe { IsWindow(overlay) } != 0
+            && unsafe { IsWindowVisible(overlay) } != 0
+        {
+            sync_window_topmost(overlay);
+        }
+    }
+    relift_aux_topmost();
 }
 
 /// 将桌宠精确放在 target_hwnd 正上方（低于遮挡 target_hwnd 的其他窗口）。
@@ -1466,23 +1652,15 @@ fn place_just_above(pet_hwnd: isize, target_hwnd: isize) -> bool {
     let target_top = (unsafe { GetWindowLongW(target_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
 
     // 幂等快路径：若跳过自身覆盖层后下一个窗口正好是 target_hwnd 且 TOPMOST 属性一致，零调用防抖动
-    let mut next = unsafe { GetWindow(pet_hwnd, GW_HWNDNEXT) };
-    let mut next_steps = 0;
-    while next != 0 && is_pet_overlay_hwnd(next) && next_steps < 16 {
-        next = unsafe { GetWindow(next, GW_HWNDNEXT) };
-        next_steps += 1;
-    }
+    let next = skip_z(pet_hwnd, GW_HWNDNEXT, 16, is_pet_overlay_hwnd);
     if next == target_hwnd && pet_top == target_top {
         return true;
     }
 
     // 寻找 target_hwnd 正上方的第一个非本宠窗口，将桌宠插在其正下方即严格高于 target_hwnd
-    let mut prev = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) };
-    let mut prev_steps = 0;
-    while prev != 0 && (prev == pet_hwnd || is_pet_overlay_hwnd(prev)) && prev_steps < 32 {
-        prev = unsafe { GetWindow(prev, GW_HWNDPREV) };
-        prev_steps += 1;
-    }
+    let prev = skip_z(target_hwnd, GW_HWNDPREV, 32, |h| {
+        h == pet_hwnd || is_pet_overlay_hwnd(h)
+    });
 
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     unsafe {
@@ -1501,19 +1679,7 @@ fn place_just_above(pet_hwnd: isize, target_hwnd: isize) -> bool {
         } else {
             SetWindowPos(pet_hwnd, prev, 0, 0, 0, 0, flags);
         }
-        // 特效层（圆环菜单）、飞袜层与截图覆盖层仍保持在桌宠之上
-        for overlay in [
-            SOCK_HWND.load(Ordering::Relaxed),
-            FX_HWND.load(Ordering::Relaxed),
-            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
-            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
-            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
-        ] {
-            if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
-                sync_window_topmost(overlay);
-            }
-        }
-        relift_aux_topmost();
+        relift_pet_overlays();
     }
     true
 }
@@ -1524,9 +1690,7 @@ fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool) {
     let mut intersects = false;
     let mut behind_taskbar = false;
     let mut seen_pet = false;
-    let mut cur = unsafe { GetTopWindow(0) };
-    let mut steps = 0;
-    while cur != 0 && steps < 512 {
+    scan_z(unsafe { GetTopWindow(0) }, GW_HWNDNEXT, 512, |cur| {
         if cur == pet_hwnd {
             seen_pet = true;
         } else if unsafe { IsWindowVisible(cur) } != 0 {
@@ -1535,16 +1699,17 @@ fn intersects_visible_taskbar(pet_hwnd: isize, pet_r: &Rect) -> (bool, bool) {
                 if let Some(cr) = visual_rect(cur) {
                     if rects_intersect(pet_r, &cr) {
                         intersects = true;
-                        if !seen_pet {
+                        // stash30：behind 只认任务栏本体。预览在上方是
+                        // 正常让位（插预览正下方），不算被任务栏盖腿。
+                        if !seen_pet && !is_taskbar_preview_class(&cls) {
                             behind_taskbar = true;
                         }
                     }
                 }
             }
         }
-        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
-        steps += 1;
-    }
+        true
+    });
     (intersects, behind_taskbar)
 }
 
@@ -1566,12 +1731,9 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
     if pet_hwnd == 0 || unsafe { IsWindow(pet_hwnd) } == 0 {
         return;
     }
-    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
     let dock = dock_target_of(pet_hwnd);
     if dock != 0 {
         if place_just_above(pet_hwnd, dock) {
-            // 吸附普通窗口时还要高于压在吸附窗口上的普通窗口（菜单/开始菜单除外）
-            ensure_above_taskbar_ex(pet_hwnd, guard, true);
             return;
         }
         set_dock_target(pet_hwnd, 0);
@@ -1580,6 +1742,7 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
         set_notopmost_only(pet_hwnd);
         return;
     }
+    let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
     if guard {
         if let Some(pet_r) = visual_rect(pet_hwnd) {
             let (intersects, _) = intersects_visible_taskbar(pet_hwnd, &pet_r);
@@ -1589,43 +1752,31 @@ pub fn demote_from_topmost(pet_hwnd: isize) {
         }
     }
     set_notopmost_only(pet_hwnd);
-    // 降到普通层后立刻按普通层规则协调（高于普通窗口、低于菜单/面板），
-    // 不等下一轮巡检
-    ensure_above_taskbar_ex(pet_hwnd, guard, true);
 }
 
-/// 非全屏置顶模式下的 Z 序协调（决策表见 zorder_logic::z_decision）：
-/// 1. 拖拽途中不干扰层级（开始拖拽时已抬到普通层顶部，松手不强行沉底）；
-/// 2. 本显示器全屏时撤下 TOPMOST，不遮挡全屏应用；
-/// 3. 吸附目标在 TOPMOST 层时精确贴在它正上方；
-/// 4. 开启任务栏遮挡保护且与任务栏重叠：抬到任务栏之上（不受后台浏览器/IDE 影响；
-///    开始菜单/任务栏预览/右键菜单等让位浮层在上方重叠时不抢 TOPMOST 盖浮层，
-///    落穿普通层抬升，浮层关闭后下一轮再压任务栏）；
-/// 5. 其余情况保持在普通窗口之上：网页右键/点击激活浏览器等普通窗口
-///    不得把桌宠压下去；只抬到普通层顶部或菜单/开始菜单/任务栏预览/
-///    设置面板正下方，不进 TOPMOST 层，对全屏与系统浮层仍让位。
-/// 拖出期间保层：目标窗（微信/豆包）激活会把桌宠压下去，守护事件进来时抬回。
-/// 全屏同屏/让位浮层（开始菜单等）仍让位；pin/已 TOPMOST 走 TOPMOST 对，
-/// 否则只抬普通层顶部不进 TOPMOST（与关置顶口径一致）。
+/// stash31 置顶口径（对齐 LOWERTOP/DeskBoy 1f8a563，只保留 kaiwen
+/// 明确要求且不冲突的两条：全屏让位、pin 关也不被网页压住）：
+/// - LOWERTOP 原版：pin 开 = TOPMOST 带 + WinEvent 守护，被遮挡/丢
+///   TOPMOST 才抬，菜单/输入法豁免；pin 关 = 普通层，仅与任务栏
+///   重叠（taskbar_guard）才抬 TOPMOST 压任务栏，其余遵循普通 Z 序。
+/// - 我们 stash23-30 在此上叠了四层：①pin 开菜单不让位居首；
+///   ②pin 关普通层天花板决策表（raise_normal_layer 先 NOTOPMOST
+///   再 HWND_TOP/天花板正下方）；③下方让位窗扫描主动降层；
+///   ④全屏标志+临时浮层保持让位。②③④任一误判都主动把桌宠
+///   降到别的窗口正下方（沉底/跑网页后），巡检过会儿抬回、点击
+///   再触发降层——层层补丁互相打架。stash31 全部删掉，回到单决策：
+///   正常路径只抬不降（永不主动降层），唯一降层是前台真全屏让位
+///   与用户关 pin 的 demote。pin 关被普通窗口遮挡或压任务栏时直接
+///   抬 TOPMOST（不走普通层天花板），菜单/开始菜单在上方重叠时让位
+///   不抬，预览只让预览本身（插其正下方，腿不被任务栏盖）。
 fn raise_drag_out_layer(pet_hwnd: isize) {
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
-    if is_pet_monitor_fullscreen(pet_hwnd) {
+    if yield_below_fullscreen(pet_hwnd) {
         return;
     }
-    if let Some(pet_r) = visual_rect(pet_hwnd) {
-        let (_obscurer, _ceiling, yield_above, _top_obs) = scan_above_pet(pet_hwnd, &pet_r);
-        if yield_above {
-            return;
-        }
-    }
-    let has_topmost = (unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
-    if PIN_TOPMOST.load(Ordering::Relaxed) || has_topmost {
-        raise_topmost_pair_ex(pet_hwnd, 0, false);
-    } else {
-        raise_normal_layer(pet_hwnd, HWND_TOP, false);
-    }
+    raise_topmost_pair_ex(pet_hwnd, 0, false);
 }
 
 /// 暂存拖出开始/结束（stash10）：开始即保层抬一次；结束重申正常层级
@@ -1640,133 +1791,16 @@ pub fn set_drag_out_active(on: bool) {
         } else if pin {
             force_pin_topmost(pet);
         } else {
-            ensure_above_taskbar_ex(pet, guard, true);
+            ensure_above_taskbar(pet, guard);
         }
     }
 }
 
-pub fn ensure_above_taskbar(pet_hwnd: isize, _panel_hwnd: Option<isize>, guard: bool) {
-    ensure_above_taskbar_ex(pet_hwnd, guard, false);
-}
-
-/// 扫描桌宠上方窗口：返回（是否有普通窗口压住桌宠，天花板窗口句柄，
-/// 是否有让位浮层在上方与桌宠重叠）。
-/// 天花板是必须让位的普通层窗口（右键菜单/开始菜单/任务栏预览/设置面板），
-/// 桌宠最多抬到它正下方；已在 TOPMOST 层的让位窗口不作天花板——
-/// 桌宠抬到普通层顶部（HWND_TOP）自然在它们之下。
-/// yield_above 不分层级：开始菜单/任务栏预览常在 TOPMOST 层，坐任务栏时
-/// 任务栏保护抢 TOPMOST 仍可能盖住它们（P1-2），须单独报给决策表让位；
-/// 只认与桌宠重叠的让位浮层类（排除任务栏本体）或 owned popup，
-/// 豁免类（提示/输入法等）与桌宠自身/特效覆盖层不算。
-fn scan_above_pet(pet_hwnd: isize, pet_r: &Rect) -> (bool, isize, bool, bool) {
-    let mut hwnds: Vec<isize> = Vec::new();
-    let mut kinds: Vec<AboveKind> = Vec::new();
-    let mut yield_above = false;
-    let mut topmost_obscurer = false;
-    let mut cur = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
-    let mut steps = 0;
-    while cur != 0 && steps < 256 {
-        if unsafe { IsWindowVisible(cur) } != 0 && !is_cloaked(cur) {
-            let cls = class_of(cur);
-            let overlay = is_pet_overlay_hwnd(cur);
-            let topmost =
-                (unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
-            // 浏览器右键菜单/下拉框/模态对话框：WS_POPUP 且有 owner
-            let popup_owned = (unsafe { GetWindowLongW(cur, GWL_STYLE) } & WS_POPUP) != 0
-                && unsafe { GetWindow(cur, GW_OWNER) } != 0;
-            // 先按重叠分类，只有普通窗口候选才需要算矩形重叠
-            let mut kind =
-                classify_above(&cls, ours(cur), overlay, popup_owned, topmost, true);
-            if kind == AboveKind::Obscurer {
-                let overlaps = visual_rect(cur)
-                    .map(|cr| rects_intersect(pet_r, &cr))
-                    .unwrap_or(false);
-                if !overlaps {
-                    kind = AboveKind::Ignore;
-                }
-            }
-            if !yield_above
-                && !overlay
-                && !is_z_exempt_class(&cls)
-                && (is_z_yield_overlay_class(&cls) || popup_owned)
-            {
-                yield_above = visual_rect(cur)
-                    .map(|cr| rects_intersect(pet_r, &cr))
-                    .unwrap_or(false);
-            }
-            // TOPMOST 层普通窗口压住桌宠（任务管理器「始终置顶」等）：
-            // classify 把它归 Ignore（普通层抬升跨不过），须单独上报，
-            // 桌宠已在 TOPMOST 层时层内重抬（stash11）
-            if topmost
-                && !topmost_obscurer
-                && !overlay
-                && !ours(cur)
-                && !is_z_yield_class(&cls)
-                && !is_z_exempt_class(&cls)
-                && !popup_owned
-            {
-                topmost_obscurer = visual_rect(cur)
-                    .map(|cr| rects_intersect(pet_r, &cr))
-                    .unwrap_or(false);
-            }
-            hwnds.push(cur);
-            kinds.push(kind);
-        }
-        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
-        steps += 1;
-    }
-    let (obscurer, ceiling_idx) = summarize_above(&kinds);
-    (
-        obscurer,
-        ceiling_idx.map(|i| hwnds[i]).unwrap_or(0),
-        yield_above,
-        topmost_obscurer,
-    )
-}
-
-/// 把桌宠抬到普通窗口层顶部（insert_after=HWND_TOP）或天花板窗口正下方。
-/// 不进 TOPMOST 层：开始菜单/任务栏预览/原生菜单（TOPMOST 层）仍在桌宠之上。
-fn raise_normal_layer(pet_hwnd: isize, insert_after: isize, has_topmost: bool) {
-    // 已紧贴天花板正下方（跳过自身覆盖层）且不在 TOPMOST 层：零调用防巡检刷屏，
-    // 交错情形（遮挡窗口在天花板之上）下每轮重复插入只会闪烁
-    if insert_after != HWND_TOP && !has_topmost {
-        let mut next = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
-        let mut steps = 0;
-        while next != 0 && is_pet_overlay_hwnd(next) && steps < 16 {
-            next = unsafe { GetWindow(next, GW_HWNDPREV) };
-            steps += 1;
-        }
-        if next == insert_after {
-            return;
-        }
-    }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    unsafe {
-        if has_topmost {
-            SetWindowPos(pet_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-        }
-        SetWindowPos(pet_hwnd, insert_after, 0, 0, 0, 0, flags);
-        // 特效层（圆环菜单）、飞袜层与截图覆盖层仍保持在桌宠之上
-        for overlay in [
-            SOCK_HWND.load(Ordering::Relaxed),
-            FX_HWND.load(Ordering::Relaxed),
-            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
-            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
-            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
-        ] {
-            if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
-                sync_window_topmost(overlay);
-            }
-        }
-        relift_aux_topmost();
-    }
-}
-
-fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
-    // stash18: 截图编辑期守护整体让位。编辑窗是 TOPMOST、主桌宠被抬到
-    // 其上保持拍照动作；关全屏置顶时守护会把桌宠降回普通层沉到编辑窗
-    // 之下，肉眼只剩抓屏图里冻住的拍照前动作（kaiwen 实机：瞬间切了、
-    // 还没拖拽选取就「变回」待机）。关窗后下一轮自动恢复层级口径。
+/// stash31：pin 关单决策（见 raise_drag_out_layer 上方口径注释）。
+/// 只抬不降：被普通窗口遮挡/被任务栏压住 -> 抬 TOPMOST；菜单/开始
+/// 菜单等让位浮层在上方重叠 -> 不抬（等它关）；预览在上方且任务栏
+/// 压住 -> 插预览正下方。已 TOPMOST 且无遮挡 -> 零调用。
+pub fn ensure_above_taskbar(pet_hwnd: isize, guard: bool) {
     if shot_editing() {
         return;
     }
@@ -1777,18 +1811,15 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
         if lbutton_down() || rbutton_down() {
             return;
         }
-        // 拖拽结束事件丢失的残留标志：鼠标已松开则清除，
-        // 否则 Z 序守护永久早返回、桌宠被压住再也抬不回来（stash11）
         PET_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    if yield_below_fullscreen(pet_hwnd) {
+        return;
     }
     if DRAG_OUT_ACTIVE.load(Ordering::Relaxed) {
         raise_drag_out_layer(pet_hwnd);
         return;
     }
-    let ex_style = unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) };
-    let has_topmost = (ex_style & WS_EX_TOPMOST) != 0;
-
-    // 吸附目标失效（关闭/隐藏/最小化/换桌面）先清掉，避免拿旧句柄判层级
     let mut dock = dock_target_of(pet_hwnd);
     if dock != 0
         && (unsafe { IsWindow(dock) } == 0
@@ -1799,54 +1830,73 @@ fn ensure_above_taskbar_ex(pet_hwnd: isize, guard: bool, _immediate: bool) {
         set_dock_target(pet_hwnd, 0);
         dock = 0;
     }
-    let dock_topmost = dock != 0
-        && (unsafe { GetWindowLongW(dock, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
-
+    if dock != 0 {
+        if place_just_above(pet_hwnd, dock) {
+            return;
+        }
+        set_dock_target(pet_hwnd, 0);
+    }
     let Some(pet_r) = visual_rect(pet_hwnd) else {
         return;
     };
     let (intersects, behind_taskbar) = intersects_visible_taskbar(pet_hwnd, &pet_r);
-    let (obscurer_above, ceiling_hwnd, yield_above, topmost_obscurer_above) =
-        scan_above_pet(pet_hwnd, &pet_r);
-
-    let state = ZState {
-        dragging: false, // 上面已提前返回
-        fullscreen_same_monitor: is_pet_monitor_fullscreen(pet_hwnd),
-        dock_topmost,
-        taskbar_guard: guard,
-        taskbar_intersects: intersects,
-        behind_taskbar,
-        yield_above,
-        has_topmost,
-        obscurer_above,
-        ceiling_above: ceiling_hwnd != 0,
-        topmost_obscurer_above,
-    };
-    match z_decision(&state) {
-        ZAction::None => {}
-        ZAction::DemoteOnly => {
-            if has_topmost {
-                set_notopmost_only(pet_hwnd);
+    let has_topmost =
+        (unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
+    // 扫上方：普通遮挡 / 让位浮层（菜单/开始菜单，不含预览）/ 最低预览
+    let mut obscured = false;
+    let mut menu_above = false;
+    let mut preview_hwnd = 0isize;
+    scan_above(pet_hwnd, 256, |cur| {
+        if unsafe { IsWindowVisible(cur) } != 0 && !ours(cur) && !is_cloaked(cur)
+            && !is_pet_overlay_hwnd(cur)
+        {
+            let cls = class_of(cur);
+            let overlaps = visual_rect(cur)
+                .map(|cr| rects_intersect(&pet_r, &cr))
+                .unwrap_or(false);
+            if overlaps {
+                if is_taskbar_preview_class(&cls) {
+                    if preview_hwnd == 0 {
+                        preview_hwnd = cur;
+                    }
+                } else if is_z_yield_overlay_class(&cls) {
+                    menu_above = true;
+                } else if !is_z_exempt_class(&cls)
+                    && !is_taskbar_or_preview_class(&cls)
+                {
+                    obscured = true;
+                }
             }
         }
-        ZAction::JustAboveDock => {
-            if !place_just_above(pet_hwnd, dock) {
-                set_dock_target(pet_hwnd, 0);
+        true
+    });
+    if preview_hwnd != 0 && behind_taskbar && !menu_above {
+        // 只让预览本身：插到预览正下方，高于任务栏本体、低于预览
+        let next = skip_z(pet_hwnd, GW_HWNDPREV, 16, is_pet_overlay_hwnd);
+        if next != preview_hwnd {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            unsafe {
+                SetWindowPos(pet_hwnd, preview_hwnd, 0, 0, 0, 0, flags);
             }
+            relift_aux_topmost();
         }
-        ZAction::RaiseTopmostTaskbar => {
-            raise_topmost_pair_ex(pet_hwnd, 0, false);
-        }
-        ZAction::RaiseNormalTop => {
-            raise_normal_layer(pet_hwnd, HWND_TOP, has_topmost);
-        }
-        ZAction::RaiseBelowCeiling => {
-            raise_normal_layer(pet_hwnd, ceiling_hwnd, has_topmost);
-        }
+        return;
+    }
+    if menu_above {
+        return;
+    }
+    if obscured || behind_taskbar || (!has_topmost && guard && intersects) {
+        raise_topmost_pair_ex(pet_hwnd, if behind_taskbar { 0 } else { 40 }, false);
     }
 }
 
 fn schedule_taskbar_recheck() {
+    let now_ms = z_now_ms();
+    let last = TASKBAR_RECHECK_LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 250 {
+        return;
+    }
+    TASKBAR_RECHECK_LAST_MS.store(now_ms, Ordering::Relaxed);
     if TASKBAR_RECHECK_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1866,9 +1916,9 @@ fn schedule_taskbar_recheck() {
             }
             for pet in live_pet_hwnds() {
                 if pin {
-                    ensure_pin_topmost(pet, None);
+                    ensure_pin_topmost(pet);
                 } else {
-                    ensure_above_taskbar_ex(pet, guard, true);
+                    ensure_above_taskbar(pet, guard);
                 }
             }
         }
@@ -1877,33 +1927,32 @@ fn schedule_taskbar_recheck() {
 }
 
 /// 开启「全屏置顶」时：在避免抢夺系统右键菜单与输入法浮层的前提下，将桌宠保持在遮挡它的任务栏/全屏/普通窗口之上
-pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
-    // 截图编辑期桌宠已在编辑窗之上居首，守护暂停避免 relift 辅助窗盖编辑窗
+pub fn ensure_pin_topmost(pet_hwnd: isize) {
     if shot_editing() {
         return;
     }
-    // stash23 更正口径：全屏应用仍让位（不压全屏游戏），非全屏任何情况居首；
-    // 退出全屏后周期自愈 700ms 内抬回
-    if is_pet_monitor_fullscreen(pet_hwnd) {
+    // kaiwen 口径：全屏让位（LOWERTOP pin 开压全屏，此处保留让位）
+    if yield_below_fullscreen(pet_hwnd) {
         return;
     }
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
+    // 以下与 LOWERTOP/DeskBoy ensure_pin_topmost 同构：菜单在上让位、
+    // 豁免类不算遮挡、被遮挡/丢 TOPMOST 才抬、被任务栏压住绝不先降层
     let ex_style = unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) };
     let lost_topmost = (ex_style & WS_EX_TOPMOST) == 0;
     let pet_r = visual_rect(pet_hwnd);
     let mut obscured = false;
     let mut behind_taskbar = false;
-    let mut obscured_fullscreen = false;
-    let mut cur = unsafe { GetWindow(pet_hwnd, GW_HWNDPREV) };
-    let mut steps = 0;
-    while cur != 0 && steps < 256 {
+    let mut menu_above = false;
+    scan_above(pet_hwnd, 256, |cur| {
         if unsafe { IsWindowVisible(cur) } != 0 && !ours(cur) && !is_cloaked(cur) {
             let cls = class_of(cur);
-            // stash23（kaiwen：置顶任何情况下居首位）：右键菜单（#32768）不再
-            // 让位，菜单压住桌宠也算遮挡、抬回其上。代价：与桌宠重叠的
-            // 系统右键菜单会被桌宠盖住一部分。
+            if is_native_menu_class(&cls) {
+                menu_above = true;
+                return false;
+            }
             if is_taskbar_or_preview_class(&cls) {
                 if let (Some(pr), Some(cr)) = (&pet_r, &visual_rect(cur)) {
                     if rects_intersect(pr, cr) {
@@ -1911,64 +1960,53 @@ pub fn ensure_pin_topmost(pet_hwnd: isize, _panel_hwnd: Option<isize>) {
                         obscured = true;
                     }
                 }
-            } else if !matches!(cls.as_str(), "Progman" | "WorkerW") {
-                // stash23：开始菜单/输入法候选/溢出托盘等浮层也不再豁免，
-                // 置顶开时一律抬到其上（代价：重叠处会盖住这些浮层）
+            } else if !is_z_overlay_exempt_class(&cls) {
                 if let (Some(pr), Some(cr)) = (&pet_r, &visual_rect(cur)) {
                     if rects_intersect(pr, cr) {
                         obscured = true;
-                        let hmon = unsafe { MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) };
-                        let mut mi = MonitorInfo {
-                            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                            rc_monitor: Rect::default(),
-                            rc_work: Rect::default(),
-                            dw_flags: 0,
-                        };
-                        if hmon != 0 && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
-                            let mr = mi.rc_monitor;
-                            if cr.left <= mr.left + 2
-                                && cr.top <= mr.top + 2
-                                && cr.right >= mr.right - 2
-                                && cr.bottom >= mr.bottom - 2
-                            {
-                                obscured_fullscreen = true;
-                            }
-                        }
                     }
                 }
             }
         }
-        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
-        steps += 1;
-    }
-    if obscured_fullscreen && !behind_taskbar {
-        return; // 全屏窗压住=让位，不与全屏应用抢层级
+        true
+    });
+    if menu_above {
+        return;
     }
     if lost_topmost || obscured {
-        // 被任务栏压住时绝不能先降为 NOTOPMOST（否则会瞬间落到任务栏后面），直接 0ms 节流抬升到 TOPMOST。
-        let need_reassert = lost_topmost;
         let throttle = if lost_topmost || behind_taskbar { 0 } else { 120 };
-        raise_topmost_pair_ex(pet_hwnd, throttle, need_reassert);
+        raise_topmost_pair_ex(pet_hwnd, throttle, lost_topmost);
     }
 }
 
 /// 切换全屏窗口或刚开启全屏置顶时，立即重申一次 TOPMOST（若已在 TOPMOST 层则不再先降层，防止被任务栏抢压）
 pub fn force_pin_topmost(pet_hwnd: isize) {
-    if shot_editing() || is_pet_monitor_fullscreen(pet_hwnd) {
-        return; // 全屏让位口径不变
+    if shot_editing() {
+        return;
+    }
+    if yield_below_fullscreen(pet_hwnd) {
+        return;
     }
     if pet_hwnd == 0 || unsafe { IsWindowVisible(pet_hwnd) } == 0 {
         return;
     }
-    // stash23：菜单在上也不让位，任何情况下重申居首
+    let mut menu_above = false;
+    scan_above(pet_hwnd, 32, |cur| {
+        menu_above = unsafe { IsWindowVisible(cur) } != 0
+            && !ours(cur)
+            && is_native_menu_class(&class_of(cur));
+        !menu_above
+    });
+    if menu_above {
+        return;
+    }
     let lost_topmost = (unsafe { GetWindowLongW(pet_hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) == 0;
     raise_topmost_pair_ex(pet_hwnd, 0, lost_topmost);
 }
 
 fn raise_topmost_pair_ex(pet_hwnd: isize, throttle_ms: u64, reassert: bool) {
     if throttle_ms > 0 {
-        let epoch = Z_EPOCH.get_or_init(Instant::now);
-        let now_ms = epoch.elapsed().as_millis() as u64 + 1;
+        let now_ms = z_now_ms();
         let map = Z_LAST_RAISE.get_or_init(|| std::sync::Mutex::new(Default::default()));
         let Ok(mut map) = map.lock() else { return };
         let prev_ms = map.get(&pet_hwnd).copied().unwrap_or(0);
@@ -1992,19 +2030,7 @@ fn raise_topmost_pair_ex(pet_hwnd: isize, throttle_ms: u64, reassert: bool) {
             SetWindowPos(pet_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         }
         SetWindowPos(pet_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        // 特效层（圆环菜单）、飞袜层与截图覆盖层必须保持在桌宠之上，不能被抬升的桌宠盖住
-        for overlay in [
-            SOCK_HWND.load(Ordering::Relaxed),
-            FX_HWND.load(Ordering::Relaxed),
-            // stash17: 截图编辑窗不再抬回桌宠之上——编辑期间桌宠要在编辑窗
-            // 之上保持拍照动作可见（点击穿透由命中轮询在编辑期强制），
-            // 否则切了动作也被不透明全屏编辑窗盖住，等于没切。
-        ] {
-            if overlay != 0 && IsWindow(overlay) != 0 && IsWindowVisible(overlay) != 0 {
-                sync_window_topmost(overlay);
-            }
-        }
-        relift_aux_topmost();
+        relift_pet_overlays();
     }
 }
 
@@ -2033,33 +2059,32 @@ unsafe extern "system" fn z_event_proc(
         return;
     }
     if event != EVENT_SYSTEM_FOREGROUND {
-        let epoch = Z_EPOCH.get_or_init(Instant::now);
-        let now_ms = epoch.elapsed().as_millis() as u64 + 1;
+        let now_ms = z_now_ms();
         let prev = Z_EVENT_LAST_MS.load(Ordering::Relaxed);
         if now_ms.saturating_sub(prev) < 16 {
             return;
         }
         Z_EVENT_LAST_MS.store(now_ms, Ordering::Relaxed);
     }
-    let taskbar_fg = event == EVENT_SYSTEM_FOREGROUND
-        && hwnd != 0
-        && is_taskbar_or_preview_class(&class_of(hwnd));
     for pet in live_pet_hwnds() {
         if pin {
             if event == EVENT_SYSTEM_FOREGROUND {
                 force_pin_topmost(pet);
             } else {
-                ensure_pin_topmost(pet, None);
+                ensure_pin_topmost(pet);
             }
         } else {
-            ensure_above_taskbar_ex(pet, guard, event == EVENT_SYSTEM_FOREGROUND);
+            ensure_above_taskbar(pet, guard);
         }
     }
-    if taskbar_fg && (pin || guard) {
-        schedule_taskbar_recheck();
-    } else if event == EVENT_SYSTEM_FOREGROUND && (pin || guard) {
-        // 普通窗口激活后 DWM 可能延迟重排 Z 序，事件当下抬升会被随后的
-        // 重排压回去；16/40/70ms 复检补抬（stash11 任务管理器路径）
+    // 前台切换/任务栏重排后 DWM 可能延迟重排 Z 序，事件当下抬升会被
+    // 随后的重排压回去；16/40/70ms 复检补抬/补插预览下方
+    if (pin || guard)
+        && (event == EVENT_SYSTEM_FOREGROUND
+            || ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_REORDER)
+                && hwnd != 0
+                && is_taskbar_or_preview_class(&class_of(hwnd))))
+    {
         schedule_taskbar_recheck();
     }
 }
@@ -2075,23 +2100,22 @@ pub fn reassert_pet_layers() {
     let guard = TASKBAR_GUARD.load(Ordering::Relaxed);
     for pet in live_pet_hwnds() {
         if pin {
-            ensure_pin_topmost(pet, None);
+            ensure_pin_topmost(pet);
         } else {
-            ensure_above_taskbar_ex(pet, guard, true);
+            ensure_above_taskbar(pet, guard);
         }
     }
 }
 
 /// 通过 WinEventHook 实时监听前台切换、任务栏 Z-order 重排与缩略图弹出，毫秒级保住置顶
-pub fn start_zorder_guard(pet_hwnd: isize, _panel_hwnd: isize) {
+pub fn start_zorder_guard(pet_hwnd: isize) {
     // stash23 周期自愈：置顶开时每 700ms 复检一次，非全屏任何路径沉底都能自己
     // 抬回来（本进程菜单/抽屉/面板等事件钩子收不到的情形靠它兜底）。
     // 只读扫描上方窗口、无遮挡不发 SetWindowPos，游戏时开销可忽略。
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_millis(700));
-        if PIN_TOPMOST.load(Ordering::Relaxed) {
-            reassert_pet_layers();
-        }
+        // stash31：pin 关也巡检自愈（被遮挡 700ms 内抬回），无遮挡零调用
+        reassert_pet_layers();
     });
     PET_HWND.store(pet_hwnd, Ordering::Relaxed);
     register_pet_hwnd(pet_hwnd);
@@ -2277,6 +2301,21 @@ unsafe extern "system" fn hook_proc(code: i32, wp: usize, lp: isize) -> isize {
                 _ => {}
             }
         }
+        // stash31 双击Ctrl：Ctrl 的 down/up 与「Ctrl 按住期间按了别的键」
+        // 的 cancel（vk=0 标记）透传；其他按键内容不为 findme 记录
+        let is_ctrl = matches!(kb.vk_code, 0x11 | 0xA2 | 0xA3);
+        if key_hook_wanted() && FINDME_ENABLED.load(Ordering::SeqCst)
+            && ((is_ctrl && (is_down || is_up))
+                || (is_down && !is_ctrl && MOD_CTRL.load(Ordering::Relaxed)))
+        {
+            if let Some(tx) = KEY_TX.get() {
+                let _ = tx.try_send(KeyEvent {
+                    vk: if is_ctrl { kb.vk_code } else { 0 },
+                    down: is_down,
+                    scan: 0, flags: 0, shift: false, ctrl: true, alt: false, caps: false,
+                });
+            }
+        }
         if is_down && key_hook_wanted() {
             let shift = MOD_SHIFT.load(Ordering::Relaxed) || ((GetAsyncKeyState(0x10) as u16 & 0x8000) != 0);
             let ctrl = MOD_CTRL.load(Ordering::Relaxed) || ((GetAsyncKeyState(0x11) as u16 & 0x8000) != 0);
@@ -2285,6 +2324,7 @@ unsafe extern "system" fn hook_proc(code: i32, wp: usize, lp: isize) -> isize {
             if let Some(tx) = KEY_TX.get() {
                 let _ = tx.try_send(KeyEvent {
                     vk: kb.vk_code,
+                    down: true,
                     scan: kb.scan_code,
                     flags: kb.flags,
                     shift,
@@ -2296,10 +2336,6 @@ unsafe extern "system" fn hook_proc(code: i32, wp: usize, lp: isize) -> isize {
         }
     }
     CallNextHookEx(0, code, wp, lp)
-}
-
-pub fn foreground() -> isize {
-    unsafe { GetForegroundWindow() }
 }
 
 pub fn restore_foreground(prev: isize) {
@@ -2326,25 +2362,13 @@ pub fn focus_window(hwnd: isize) -> bool {
         if IsWindowVisible(hwnd) == 0 {
             return false;
         }
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
+        if GetForegroundWindow() == hwnd {
             return true;
         }
-        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-        let fg_tid = if fg != 0 {
-            GetWindowThreadProcessId(fg, std::ptr::null_mut())
-        } else {
-            0
-        };
+        let (fg_tid, target_tid, attached_fg) = attach_fg_thread(hwnd);
         let cur_tid = GetCurrentThreadId();
-        let mut attached_fg = false;
-        let mut attached_cur = false;
-        if fg_tid != 0 && fg_tid != target_tid && IsHungAppWindow(fg) == 0 {
-            attached_fg = AttachThreadInput(fg_tid, target_tid, 1) != 0;
-        }
-        if cur_tid != target_tid {
-            attached_cur = AttachThreadInput(cur_tid, target_tid, 1) != 0;
-        }
+        let attached_cur = cur_tid != target_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         if attached_cur {
@@ -2415,20 +2439,20 @@ pub fn send_ctrl_v() -> bool {
 pub fn z_diag() -> String {
     let pets = live_pet_hwnds();
     let mut parts = vec![format!(
-        "pin={} guard={} dragging={} drag_out={} visible={}",
+        "pin={} guard={} dragging={} drag_out={} visible={} fullscreen={} shot={}",
         PIN_TOPMOST.load(Ordering::Relaxed) as u8,
         TASKBAR_GUARD.load(Ordering::Relaxed) as u8,
         PET_DRAGGING.load(Ordering::Relaxed) as u8,
         DRAG_OUT_ACTIVE.load(Ordering::Relaxed) as u8,
         PET_VISIBLE.load(Ordering::Relaxed) as u8,
+        foreground_info().map(|i| i.is_fullscreen).unwrap_or(false) as u8,
+        SHOT_EDITING.load(Ordering::Relaxed) as u8,
     )];
     for pet in pets {
         let top = (unsafe { GetWindowLongW(pet, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0;
         let mut above: Vec<String> = Vec::new();
         if let Some(pr) = visual_rect(pet) {
-            let mut cur = unsafe { GetWindow(pet, GW_HWNDPREV) };
-            let mut steps = 0;
-            while cur != 0 && steps < 64 && above.len() < 6 {
+            scan_above(pet, 64, |cur| {
                 if unsafe { IsWindowVisible(cur) } != 0 && !is_cloaked(cur) {
                     if let Some(cr) = visual_rect(cur) {
                         if rects_intersect(&pr, &cr) {
@@ -2444,9 +2468,8 @@ pub fn z_diag() -> String {
                         }
                     }
                 }
-                cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
-                steps += 1;
-            }
+                above.len() < 6
+            });
         }
         parts.push(format!("pet topmost={} above=[{}]", top as u8, above.join(",")));
     }
@@ -2466,6 +2489,19 @@ pub fn start_keyboard_hook(app: AppHandle) {
             let fg = unsafe { GetForegroundWindow() };
             // 只跳过设置/校准器/截图等带输入的窗口，桌宠本体被点击激活时不抑制打字动画
             if ours(fg) && !is_pet_hwnd(fg) {
+                continue;
+            }
+            // stash31 双击Ctrl找我：vk=0 是组合 cancel 标记，Ctrl 只报阶段
+            if ev.vk == 0 || matches!(ev.vk, 0x11 | 0xA2 | 0xA3) {
+                if FINDME_ENABLED.load(Ordering::SeqCst) {
+                    if let Some(pet) = app.get_webview_window("pet") {
+                        let phase = if ev.vk == 0 { "cancel" } else if ev.down { "down" } else { "up" };
+                        let _ = pet.emit("ctrl-tap", serde_json::json!({ "phase": phase }));
+                    }
+                }
+                continue;
+            }
+            if !KEY_ENABLED.load(Ordering::SeqCst) {
                 continue;
             }
             if let Some(ch) = vk_text(ev, fg) {
@@ -2512,34 +2548,27 @@ pub fn start_keyboard_hook(app: AppHandle) {
 }
 
 // 事件驱动剪贴板监听（WM_CLIPBOARDUPDATE）：只向防抖工作线程投递序号，不在 WndProc 同步抢剪贴板锁
+fn register_clip_formats(names: &[&str]) -> Vec<u32> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let w = wide(name);
+            let id = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
+            if id != 0 { Some(id) } else { None }
+        })
+        .collect()
+}
+
 fn spreadsheet_clip_formats() -> &'static [u32] {
     static FMTS: OnceLock<Vec<u32>> = OnceLock::new();
-    FMTS.get_or_init(|| {
-        ["Biff12", "Biff8", "XML Spreadsheet", "ET.Sheet"]
-            .iter()
-            .filter_map(|name| {
-                let w = wide(name);
-                let id = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
-                if id != 0 { Some(id) } else { None }
-            })
-            .collect()
-    })
+    FMTS.get_or_init(|| register_clip_formats(&["Biff12", "Biff8", "XML Spreadsheet", "ET.Sheet"]))
 }
 
 /// 密码管理器等标记的敏感内容：带 ExcludeClipboardContentFromMonitorProcessing
 /// 格式的内容不读、不入箱。
 fn sensitive_clip_formats() -> &'static [u32] {
     static FMTS: OnceLock<Vec<u32>> = OnceLock::new();
-    FMTS.get_or_init(|| {
-        ["ExcludeClipboardContentFromMonitorProcessing"]
-            .iter()
-            .filter_map(|name| {
-                let w = wide(name);
-                let id = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
-                if id != 0 { Some(id) } else { None }
-            })
-            .collect()
-    })
+    FMTS.get_or_init(|| register_clip_formats(&["ExcludeClipboardContentFromMonitorProcessing"]))
 }
 
 fn should_skip_clipboard_read() -> bool {
@@ -2702,29 +2731,18 @@ pub fn start_clipboard_listener(app: AppHandle) {
                         if !text.is_empty() {
                             if text != last {
                                 last = text.clone();
-                                // 暂存入箱（哈希去重：自己复制回只更新时间，不重复/不提示）
-                                if STASH_ON.load(Ordering::SeqCst)
-                                    && STASH_TEXT_ON.load(Ordering::SeqCst)
+                                // 暂存入箱（配置单源 AppState，apply_switches 写）
+                                let st = app.state::<crate::AppState>();
+                                if st.stash_on.load(Ordering::Relaxed)
+                                    && st.stash_text_on.load(Ordering::Relaxed)
                                 {
-                                    if let Some(cfg) = stash_cfg_path() {
-                                        if let Ok(crate::stash::AddResult::New(_)) =
-                                            crate::stash::add_text(
-                                                &cfg,
-                                                &text,
-                                                "clipboard",
-                                                STASH_TEXT_MAX.load(Ordering::SeqCst),
-                                                STASH_IMAGE_MAX.load(Ordering::SeqCst),
-                                            )
-                                        {
-                                            for label in ["pet", "panel", "stash"] {
-                                                let _ = app.emit_to(
-                                                    label,
-                                                    "stash-changed",
-                                                    serde_json::json!({ "kind": "text", "source": "clipboard" }),
-                                                );
-                                            }
-                                        }
-                                    }
+                                    crate::stash_clipboard_text(
+                                        &app,
+                                        st.cfg_path(),
+                                        &text,
+                                        st.stash_text_max.load(Ordering::Relaxed),
+                                        st.stash_image_max.load(Ordering::Relaxed),
+                                    );
                                 }
                                 if text.chars().count() <= 500 && !crate::stash::is_suppressed(&text) {
                                     if let Some(pet) = app.get_webview_window("pet") {
@@ -2732,32 +2750,22 @@ pub fn start_clipboard_listener(app: AppHandle) {
                                     }
                                 }
                             }
-                        } else if STASH_ON.load(Ordering::SeqCst)
-                            && STASH_IMAGE_ON.load(Ordering::SeqCst)
-                        {
+                        } else {
                             // 文字为空才看图片（Word 等图文混排不误存图片）
-                            if let Ok(img) = c.get_image() {
-                                if let Some(cfg) = stash_cfg_path() {
-                                    if let Ok(crate::stash::AddResult::New(_)) =
-                                        crate::stash::add_image_rgba(
-                                            &cfg,
-                                            img.width as u32,
-                                            img.height as u32,
-                                            &img.bytes,
-                                            "clipboard",
-                                            "",
-                                            STASH_TEXT_MAX.load(Ordering::SeqCst),
-                                            STASH_IMAGE_MAX.load(Ordering::SeqCst),
-                                        )
-                                    {
-                                        for label in ["pet", "panel", "stash"] {
-                                            let _ = app.emit_to(
-                                                label,
-                                                "stash-changed",
-                                                serde_json::json!({ "kind": "image", "source": "clipboard" }),
-                                            );
-                                        }
-                                    }
+                            let st = app.state::<crate::AppState>();
+                            if st.stash_on.load(Ordering::Relaxed)
+                                && st.stash_image_on.load(Ordering::Relaxed)
+                            {
+                                if let Ok(img) = c.get_image() {
+                                    crate::stash_clipboard_image(
+                                        &app,
+                                        st.cfg_path(),
+                                        img.width as u32,
+                                        img.height as u32,
+                                        &img.bytes,
+                                        st.stash_text_max.load(Ordering::Relaxed),
+                                        st.stash_image_max.load(Ordering::Relaxed),
+                                    );
                                 }
                             }
                         }

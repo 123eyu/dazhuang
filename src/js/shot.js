@@ -76,13 +76,7 @@ function toast(msg, isErr = false) {
   toast._t = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
-function logShot(msg) {
-  try {
-    if (window.__TAURI__ && window.__TAURI__.core) {
-      window.__TAURI__.core.invoke('debug_log', { msg: 'shot: ' + String(msg) });
-    }
-  } catch (e) { /* 忽略 */ }
-}
+function logShot(msg) { bridge.debugLog('shot: ' + String(msg)); }
 
 function activeMonCssRect(selRectCss = null, avoidPt = null) {
   if (!shot) return { left: 0, top: 0, width: window.innerWidth || 800, height: window.innerHeight || 600 };

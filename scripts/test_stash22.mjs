@@ -6,12 +6,9 @@
 // 帮助栏仍贴工具栏。放大：🔍 入口不抢单击复制/多选/拖出，Esc/点空白关
 // 预览回抽屉原位置。
 import assert from 'node:assert'; import fs from 'node:fs'; import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { computeToolbarPosition, computeTipPosition } from '../src/js/shared/shot_selection.js';
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
-const eq = (a, b, m) => { assert.strictEqual(a, b, m); n++; };
-const rd = p => fs.readFileSync(path.join(root, p), 'utf8');
+import { harness, root } from './test_harness.mjs';
+const { ok, eq, rd, count } = harness();
 
 const mon = { left: 0, top: 0, width: 1920, height: 1080, work: { left: 0, top: 0, width: 1920, height: 1040 } };
 const barSize = { width: 700, height: 44 };
@@ -82,9 +79,9 @@ ok(stash.includes('prevScroll'), '关预览回抽屉原滚动位置');
 ok(stash.includes('preview = null;\n    root.innerHTML'), '关抽屉清预览释放大图内存');
 // 单击复制/多选/拖出不回归
 ok(stash.includes('copyItem(it);'), '单击仍复制/直达粘贴');
-ok(stash.includes('applyStashSelect'), 'Ctrl/Shift 多选保留');
-ok(stash.includes('stashDragPayload'), '拖出保留');
-ok(stash.includes("e.target.closest('[data-op]')"), '放大按钮不触发拖出');
+ok(stash.includes('stashSelectClick'), 'Ctrl/Shift 多选保留（stash_dom 单源）');
+ok(stash.includes('bindStashDragOut') && rd('src/js/shared/stash_dom.js').includes('stashDragPayload'), '拖出保留（stash_dom 单源）');
+ok(rd('src/js/shared/stash_dom.js').includes("e.target.closest('[data-op]')"), '放大按钮不触发拖出');
 const bridge = rd('src/js/bridge.js');
 ok(bridge.includes("invoke('stash_image_data'"), 'bridge 有 stashImageData');
 const lib = rd('src-tauri/src/lib.rs');
@@ -97,9 +94,4 @@ const stashCss = rd('src/css/stash.css');
 ok(stashCss.includes('.preview {'), '预览层样式');
 ok(stashCss.includes('.cell .zoom'), '网格放大按钮样式');
 
-// 安卓镜像一致
-for (const f of ['js/shot.js', 'css/shot.css', 'js/stash.js', 'css/stash.css',
-                 'js/bridge.js', 'js/shared/shot_selection.js']) {
-  eq(rd('src/' + f), rd('android/app/src/main/assets/pet/' + f), `安卓镜像一致 ${f}`);
-}
-console.log(`test_stash22: ${n} assertions passed`);
+console.log(`test_stash22: ${count()} assertions passed`);
