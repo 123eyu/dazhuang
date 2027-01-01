@@ -250,15 +250,17 @@ export function updateExportBox(force = false) {
   $('outBox').value = JSON.stringify(buildExportManifest(), null, 2);
 }
 
-export function isDesktopWritable() {
-  return bridge.isDesktop() && !!CS.curSpec && !CS.curSpec.baseUrl;
+// 落盘可写：桌面 Tauri 与安卓 PetBridge 都有 saveCharacterManifest/Asset（feed7 安卓同口径），
+// 浏览器预览无落盘桥只存草稿；在线 URL 角色先导入为本地再热保存
+export function isDiskWritable() {
+  return (bridge.isDesktop() || bridge.isAndroid()) && !!CS.curSpec && !CS.curSpec.baseUrl;
 }
 
 export function isDirty() {
   if (!CS.curSpec) return false;
   if (JSON.stringify(buildExportManifest()) !== CS.lastSavedManifestJson) return true;
   if (pendingRawBlobs.size > 0) return true;
-  const desk = isDesktopWritable();
+  const desk = isDiskWritable();
   for (const item of editedAssets.values()) {
     if (!item) continue;
     if (desk ? !item.savedToDisk : !item.savedDraft) return true;
@@ -268,8 +270,8 @@ export function isDirty() {
 
 export function canAutoSaveNow() {
   if (!CS.curSpec) return false;
-  if (bridge.isDesktop()) {
-    return (isDesktopWritable() && (!!CS.curSpec.installed || !!CS.curSpec.builtin)) || !!CS.curSpec.baseUrl;
+  if (bridge.isDesktop() || bridge.isAndroid()) {
+    return (isDiskWritable() && (!!CS.curSpec.installed || !!CS.curSpec.builtin)) || !!CS.curSpec.baseUrl;
   }
   return true;
 }
@@ -278,14 +280,14 @@ export function updateSaveUI(mode = null) {
   const badge = $('saveStatusBadge');
   const topBtn = $('btnSaveTop');
   const bottomBtn = $('btnSaveTauri');
-  const desktopCustom = isDesktopWritable();
+  const diskWritable = isDiskWritable();
   if (topBtn) {
-    topBtn.textContent = desktopCustom
+    topBtn.textContent = diskWritable
       ? (CS.curSpec.builtin ? '保存' : (CS.curSpec.installed ? '保存修改' : '保存并安装'))
       : '保存草稿';
   }
   if (bottomBtn) {
-    bottomBtn.style.display = desktopCustom ? 'inline-block' : 'none';
+    bottomBtn.style.display = diskWritable ? 'inline-block' : 'none';
     bottomBtn.textContent = CS.curSpec && (CS.curSpec.installed || CS.curSpec.builtin) ? '保存到角色并热生效' : '保存并安装到桌宠';
   }
   if (!badge) return;
@@ -346,7 +348,7 @@ export async function saveAllChanges({ manual = false, silent = false } = {}) {
         const manifest = buildExportManifest();
         const manifestJson = JSON.stringify(manifest);
 
-        if (isDesktopWritable()) {
+        if (isDiskWritable()) {
           if (!CS.curSpec.installed && !CS.curSpec.builtin && !manual) {
             // 草稿写入失败（配额满/存储异常）必须抛错标保存失败，
             // 不能吞错后把 lastSaved/savedDraft 标成已保存误导用户
@@ -541,7 +543,7 @@ export async function saveAllChanges({ manual = false, silent = false } = {}) {
           if (manual) {
             const tip = CS.curSpec.builtin
               ? '内置「大壮」不可直接覆盖安装，已暂存草稿（可点「导出角色 ZIP」或「下载 JSON」）'
-              : (bridge.isDesktop()
+              : ((bridge.isDesktop() || bridge.isAndroid())
                 ? '在线 URL 角色已暂存草稿，请先导入为本地角色后再直接热保存'
                 : '已保存配置草稿（浏览器预览模式请点「导出角色 ZIP」或「下载 JSON」落盘）');
             setToast(tip);

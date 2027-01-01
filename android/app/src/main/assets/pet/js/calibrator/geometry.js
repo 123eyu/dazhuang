@@ -339,7 +339,11 @@ export function toBoxLocal(obb, px, py) {
 
 export function hitTestBoxes(px, py, act, mf) {
   const items = listVisibleBoxes(act, mf);
-  const hr = 7 / editorK();
+  // 触摸热区放大（feed7）：粗指针手柄半径 7→16 屏幕 px，框内移动垫 3→10，桌面口径不变
+  const coarse = typeof window !== 'undefined' && window.matchMedia
+    && window.matchMedia('(pointer: coarse)').matches;
+  const hr = (coarse ? 16 : 7) / editorK();
+  const movePad = (coarse ? 10 : 3) / editorK();
   const rotDist = 22 / editorK();
   for (let i = items.length - 1; i >= 0; i--) {
     const { target, obb } = items[i];
@@ -356,7 +360,7 @@ export function hitTestBoxes(px, py, act, mf) {
         }
       }
     }
-    if (Math.abs(lx) <= hw + 3 / editorK() && Math.abs(ly) <= hh + 3 / editorK()) {
+    if (Math.abs(lx) <= hw + movePad && Math.abs(ly) <= hh + movePad) {
       return { target, obb, op: 'move', cursor: 'move' };
     }
   }

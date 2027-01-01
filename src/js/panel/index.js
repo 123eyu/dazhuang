@@ -138,8 +138,17 @@ export async function initPanel(container, opts = {}) {
     if (PS.endHoverPreview) PS.endHoverPreview();
     if (PS.captureHotkey) cancelHotkeyCapture();
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && PS.endHoverPreview) PS.endHoverPreview();
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) {
+      if (PS.endHoverPreview) PS.endHoverPreview();
+      return;
+    }
+    // 安卓面板与角色助手是两个 Activity：助手保存的广播只到悬浮窗，
+    // 面板切回前台必须重读清单，否则助手新增动作在动作页找不到（feed8）
+    if (bridge.isAndroid() && !document.getElementById('panel-modal')) {
+      await reload();
+      await render();
+    }
   });
 }
 

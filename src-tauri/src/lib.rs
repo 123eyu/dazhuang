@@ -1,6 +1,7 @@
 // 大壮桌宠 · 全平台版后端（Windows / macOS）
 mod characters;
 mod config;
+mod instance;
 mod stash;
 mod vault;
 mod updater;
@@ -541,22 +542,9 @@ fn apply_rect_on_window(
     }
 }
 
-// 版本号跟随上游并加开发号：上游 2.3.0-5 → 本仓 2.3.0-5-Dev.01。
-// Cargo/tauri/package 内部 semver 写 2.3.0-5-Dev.1（.01 前导零不合
-// semver），此处派生显示版时把开发号补零到两位；不再手写死版本号，
-// 避免漏改导致设置里显示旧版本、更新检查反复提示。
+// 版本号纯显示 Cargo 版本，不加任何 dev 后缀（kaiwen 2027-01-01 定）。
 fn app_version() -> &'static str {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        let v = env!("CARGO_PKG_VERSION");
-        match v.rsplit_once("-Dev.") {
-            Some((base, n)) => match n.parse::<u32>() {
-                Ok(n) => format!("{base}-Dev.{n:02}"),
-                Err(_) => v.to_string(),
-            },
-            None => format!("{}-Dev", v.replacen('-', ".", 1)),
-        }
-    })
+    env!("CARGO_PKG_VERSION")
 }
 
 /// 运行时置顶/撤置顶唯一入口（stash32）：Windows 只走 win 路径
@@ -769,6 +757,68 @@ fn summon_arg(args: &[String]) -> Option<String> {
         }
     }
     Some(val)
+}
+
+/// 同文件夹第二实例的消息入口（instance 命名管道/socket 线程回调）：
+/// 带实例标识，只处理发给本文件夹实例的；setup 完成前先排队。
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static PENDING_INSTANCE_MSGS: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+
+fn on_instance_message(raw: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    if v.get("key").and_then(|k| k.as_str()) != Some(instance::key().as_str()) {
+        return;
+    }
+    let summon = v
+        .get("summon")
+        .and_then(|t| t.as_str())
+        .map(|t| t.to_string());
+    match APP_HANDLE.get() {
+        Some(app) => dispatch_instance_message(app, summon),
+        None => {
+            if let Ok(mut q) = PENDING_INSTANCE_MSGS.lock() {
+                q.push(summon);
+            }
+        }
+    }
+}
+
+fn dispatch_instance_message(app: &AppHandle, summon: Option<String>) {
+    if let Some(target) = summon {
+        emit_summon(app, &target);
+        return;
+    }
+    #[cfg(windows)]
+    let prev = platform::foreground_hwnd();
+    let pin_top = platform::pin_topmost();
+    #[cfg(windows)]
+    let guard = platform::taskbar_guard();
+    // 同文件夹重复双击：给所有 pet* 同步 recall 并拉回可见且按全屏置顶开关维持层级（不抢前台焦点）
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("pet") {
+            let _ = win.emit("panel-cmd", serde_json::json!({ "cmd": "recall" }));
+            set_window_topmost(&win, pin_top);
+            let _ = win.set_focusable(false);
+            let _ = win.show();
+        }
+    }
+    #[cfg(windows)]
+    {
+        platform::restore_foreground(prev);
+        for (label, win) in app.webview_windows() {
+            if label.starts_with("pet") {
+                if let Ok(hwnd) = win.hwnd() {
+                    if pin_top {
+                        platform::force_pin_topmost(hwnd.0 as isize);
+                    } else {
+                        platform::ensure_above_taskbar(hwnd.0 as isize, guard);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -1230,6 +1280,7 @@ fn build_hidden_sock_window(app: &AppHandle, state: &AppState) -> Result<Webview
     state.sock_ready.store(false, Ordering::SeqCst);
     let build_once = || {
         WebviewWindowBuilder::new(app, "sock", WebviewUrl::App("sock.html".into()))
+            .data_directory(instance::webview_data_dir())
             .title("sock")
             .transparent(true)
             .decorations(false)
@@ -1681,6 +1732,7 @@ async fn open_panel(app: AppHandle, state: State<'_, AppState>, page: String) ->
         let url = format!("panel.html?page={}", encode_query_val(&page));
         let build_once = || {
             WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App(url.clone().into()))
+                .data_directory(instance::webview_data_dir())
                 .title("大壮 · 设置")
                 .transparent(false)
                 .decorations(true)
@@ -1945,7 +1997,7 @@ async fn download_update(app: AppHandle, state: State<'_, AppState>) -> Result<S
 #[tauri::command]
 fn install_update(app: AppHandle, state: State<AppState>, path: String) -> Result<(), String> {
     // 只接受本会话经过 download_update 校验且在下载目录内的安装包
-    let dir = std::env::temp_dir().join("dazhuang-update");
+    let dir = instance::update_temp_dir();
     let canon = std::fs::canonicalize(&path).map_err(|_| "安装包不存在".to_string())?;
     let dir_canon = std::fs::canonicalize(&dir).map_err(|_| "安装包不存在".to_string())?;
     if !canon.starts_with(&dir_canon) {
@@ -2528,6 +2580,7 @@ async fn open_calibrator(app: AppHandle, state: State<'_, AppState>, char_id: Op
     };
     let build_once = || {
         WebviewWindowBuilder::new(&app, "calibrator", WebviewUrl::App(url.clone().into()))
+            .data_directory(instance::webview_data_dir())
             // Windows 上 Tauri 默认接管 WebView2 拖放生成 DragDropEvent，
             // 会拦截前端 HTML5 拖放（动作列表拖拽排序、画布拖入文件均显示禁止光标）；
             // 角色助手只用 HTML5 拖放，不用 Tauri 拖放事件，必须关掉默认处理器。
@@ -2581,6 +2634,7 @@ async fn fx_show(app: AppHandle, state: State<'_, AppState>) -> Result<serde_jso
     } else {
         let build_once = || {
             WebviewWindowBuilder::new(&app, "fx", WebviewUrl::App("fx.html".into()))
+                .data_directory(instance::webview_data_dir())
                 .title("大壮 · 特效")
                 .transparent(true)
                 .decorations(false)
@@ -2765,6 +2819,7 @@ async fn start_shot(app: AppHandle, state: State<'_, AppState>) -> Result<bool, 
         } else {
             let build_once = || {
                 WebviewWindowBuilder::new(&app, "shot", WebviewUrl::App("shot.html".into()))
+                    .data_directory(instance::webview_data_dir())
                     .title("大壮 · 截图")
                     .transparent(false)
                     .decorations(false)
@@ -2993,6 +3048,7 @@ async fn pin_shot(
         .and_then(|win| win.scale_factor().ok())
         .filter(|v| *v > 0.0).unwrap_or(1.0);
     let built = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App("pin.html".into()))
+        .data_directory(instance::webview_data_dir())
         .title("钉图")
         .transparent(true)
         .decorations(false)
@@ -3560,6 +3616,7 @@ async fn set_instances(app: AppHandle, n: u32) -> Result<u32, String> {
         let url = format!("pet.html?inst={}", k);
         let build_once = || {
             WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App(url.clone().into()))
+                .data_directory(instance::webview_data_dir())
                 .title("大壮")
                 .transparent(true)
                 .decorations(false)
@@ -4456,6 +4513,7 @@ fn open_side_window(
     } else {
         build_window_retry(app, label, || {
             WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+                .data_directory(instance::webview_data_dir())
                 .background_color(tauri::window::Color(0, 0, 0, 0))
                 .title(title)
                 .transparent(true)
@@ -4665,7 +4723,7 @@ fn log_line(config_path: &std::path::Path, msg: &str) {
     let path = config_path
         .parent()
         .map(|p| p.join("dazhuang.log"))
-        .unwrap_or_else(|| std::env::temp_dir().join("dazhuang.log"));
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("dazhuang-{}.log", instance::key())));
     let truncate = std::fs::metadata(&path)
         .map(|m| m.len() > 512 * 1024)
         .unwrap_or(false);
@@ -5541,6 +5599,12 @@ pub fn run() {
     if updater::maybe_run_update_helper() {
         return;
     }
+    // 按 exe 文件夹单实例：同文件夹已有实例时把召唤/唤起发给它就退出
+    // （不碰配置与 WebView2）；不同文件夹各开各的，互不影响。
+    let startup_summon = summon_arg(&std::env::args().collect::<Vec<_>>());
+    if instance::acquire(startup_summon.clone(), on_instance_message) {
+        return;
+    }
     // 没有 WebView2 运行库的电脑先给中文提示并自动安装（先加载代理配置以兼容内网/代理环境）
     #[cfg(windows)]
     {
@@ -5551,7 +5615,6 @@ pub fn run() {
         updater::set_proxy(proxy_mode, proxy_url);
         platform::ensure_webview2();
     }
-    let startup_summon = summon_arg(&std::env::args().collect::<Vec<_>>());
     tauri::Builder::default()
         .manage(AppState::new())
         .register_asynchronous_uri_scheme_protocol("petchar", |ctx, req, responder| {
@@ -5564,43 +5627,6 @@ pub fn run() {
             let state = ctx.app_handle().state::<AppState>();
             serve_shot_protocol(&state, req)
         })
-        // 单实例兜底：第二实例直接退出并唤起已有实例（配置与目录解析推迟到 setup，
-        // 第二实例不碰磁盘即退出）
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(target) = summon_arg(&args) {
-                emit_summon(app, &target);
-                return;
-            }
-            #[cfg(windows)]
-            let prev = platform::foreground_hwnd();
-            let pin_top = platform::pin_topmost();
-            #[cfg(windows)]
-            let guard = platform::taskbar_guard();
-            // 第二进程唤起：给所有 pet* 同步 recall 并拉回可见且按全屏置顶开关维持层级（不抢前台焦点）
-            for (label, win) in app.webview_windows() {
-                if label.starts_with("pet") {
-                    let _ = win.emit("panel-cmd", serde_json::json!({ "cmd": "recall" }));
-                    set_window_topmost(&win, pin_top);
-                    let _ = win.set_focusable(false);
-                    let _ = win.show();
-                }
-            }
-            #[cfg(windows)]
-            {
-                platform::restore_foreground(prev);
-                for (label, win) in app.webview_windows() {
-                    if label.starts_with("pet") {
-                        if let Ok(hwnd) = win.hwnd() {
-                            if pin_top {
-                                platform::force_pin_topmost(hwnd.0 as isize);
-                            } else {
-                                platform::ensure_above_taskbar(hwnd.0 as isize, guard);
-                            }
-                        }
-                    }
-                }
-            }
-        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -5725,6 +5751,37 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            let _ = APP_HANDLE.set(handle.clone());
+            // 主宠窗口改代码创建（原 tauri.conf.json 静态窗口）：WebView2
+            // 数据目录要按 exe 文件夹分开，静态配置给不了动态路径。
+            // 属性与原配置逐项一致。
+            let _ = WebviewWindowBuilder::new(&handle, "pet", WebviewUrl::App("pet.html".into()))
+                .data_directory(instance::webview_data_dir())
+                .title("大壮")
+                .inner_size(220.0, 460.0)
+                .transparent(true)
+                .decorations(false)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .visible(false)
+                .build();
+            // 启动期间排队的第二实例消息等前端监听就绪再发（同 startup_summon）
+            let queued: Vec<Option<String>> = PENDING_INSTANCE_MSGS
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            if !queued.is_empty() {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    for summon in queued {
+                        dispatch_instance_message(&h, summon);
+                    }
+                });
+            }
             let state = handle.state::<AppState>();
             let path = state.cfg_path().clone();
             if let Some(dir) = path.parent() {
@@ -5756,14 +5813,16 @@ pub fn run() {
             #[cfg(windows)]
             {
                 platform::set_taskbar_guard(ini_bool(&text, "taskbar_guard", true));
-                if ini_bool(&text, "summon_menu", false) {
+                // 右键召唤菜单是全局单份注册表：只由第一个大壮自动注册，
+                // 后开的其他文件夹实例不覆盖（面板里手动切换仍可改指向）
+                if ini_bool(&text, "summon_menu", false) && instance::is_primary() {
                     let _ = set_summon_menu(true);
                 }
             }
             // 开机自启只在首次运行（ini 里还没有 autostart 键）按默认开启一次；
             // 之后以系统实际状态为准，不再每次启动把用户在系统设置里的禁用改回去，
             // 也不主动 disable。用户在面板切换时由 set_autostart 写注册表。
-            if config::ini_get(&text, "pet", "autostart").is_none() {
+            if config::ini_get(&text, "pet", "autostart").is_none() && instance::is_primary() {
                 use tauri_plugin_autostart::ManagerExt;
                 let manager = handle.autolaunch();
                 if !manager.is_enabled().unwrap_or(false) {
@@ -5846,7 +5905,7 @@ pub fn run() {
                 let _tray = tray_builder
                     .menu(&menu)
                     .show_menu_on_left_click(true)
-                    .tooltip("大壮桌宠")
+                    .tooltip(format!("大壮桌宠（{}）", instance::folder_name()))
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "recall" => {
                             // 托盘「叫回大壮」：被别的程序挡住 / 自己跑到屏幕外时一键拉回最前

@@ -32,7 +32,7 @@ class PetBridge(
 ) {
 
     companion object {
-        const val VERSION = "3.1.0-1"
+        const val VERSION = "3.3.1"
         // 更新源统计用 UA：DaZhuang/<版本> (android; <架构>)，便于服务端按平台/版本拆分存量
         val USER_AGENT: String by lazy {
             val arch = when (Build.SUPPORTED_ABIS.firstOrNull()) {
@@ -207,6 +207,16 @@ class PetBridge(
         }
     }
 
+    /** 角色助手（feed7）：全屏 WebView Activity 打开 calibrator.html，返回关闭回面板 */
+    @JavascriptInterface
+    fun openCalibrator(charId: String) {
+        try {
+            CalibratorActivity.launch(ctx, charId)
+        } catch (_: Exception) {
+            // 宿主正在销毁时 startActivity 会抛错，忽略不崩
+        }
+    }
+
     @JavascriptInterface
     fun closePanel() {
         // JS 桥线程调用 closeAction（Activity.finish）不安全，统一投递到主线程。
@@ -280,6 +290,10 @@ class PetBridge(
     @JavascriptInterface
     fun deleteCharacterAction(charId: String, actionId: String): String =
         CharacterStore.deleteCharacterAction(appCtx, charId, actionId)
+
+    @JavascriptInterface
+    fun deleteCharacterAsset(charId: String, relPath: String): String =
+        CharacterStore.deleteCharacterAsset(appCtx, charId, relPath)
 
     @JavascriptInterface
     fun renameCharacter(charId: String, newName: String): String =

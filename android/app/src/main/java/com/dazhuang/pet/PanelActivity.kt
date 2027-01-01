@@ -90,6 +90,10 @@ class PanelActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 从角色助手 Activity 返回时通知面板重读角色清单（feed8）：
+        // 保存广播只发悬浮窗，面板不重读则新增动作在动作页找不到。
+        // 首次 onResume 页面未加载完监听不存在，初始加载本身读最新清单，无副作用。
+        if (::web.isInitialized) PetBridge.emit(web, "characters-changed", "{}")
         // 如果 Service 还没启动且用户未主动关闭悬浮窗，尝试拉起；
         // 无悬浮窗权限时不启动（service 里 addView 会抛错），设置页本身可独立用
         val userClosed = getSharedPreferences("pet", Context.MODE_PRIVATE)

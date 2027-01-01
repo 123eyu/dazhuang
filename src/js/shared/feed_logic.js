@@ -116,7 +116,18 @@ function spray(st, t, params, rand) {
   st.phase = 'active';
 }
 
-export function feedStep(st, t, { enabled, params, allowed, rand = Math.random } = {}) {
+export function feedStep(st, t, { enabled, params, allowed, suspended = false, rand = Math.random } = {}) {
+  // 喂食中隐藏桌宠/全屏自动隐藏（feed6）：立即中止本局清场，不结算台词、
+  // 不计成功/失败，间隔从中止时刻重计；恢复显示不续局（食物已清），
+  // 下一局按间隔正常喷。食物小窗不能留在最上层挡触摸、也不能拖喂计数。
+  if (suspended && st.phase === 'active') {
+    st.phase = 'idle';
+    st.items = [];
+    st.intervalMin = enabled ? params.intervalMin : 0;
+    st.nextAt = enabled ? t + params.intervalMin * 60 : 0;
+    st.limitSec = 0;
+    return 'abort';
+  }
   if (!enabled) {
     if (st.phase !== 'idle' || st.items.length || st.nextAt) {
       st.phase = 'idle'; st.items = []; st.nextAt = 0; st.intervalMin = 0; st.limitSec = 0;

@@ -251,7 +251,7 @@ function buildBuiltinDazhuangRaw() {
     id: 'dazhuang',
     name: '大壮',
     author: 'LOWERTOP',
-    version: '3.1.0-1',
+    version: '3.3.1',
     builtin: true,
     avatar: 'avatar_shy.webp',
     defaultScale: DEFAULT_SCALE,
@@ -868,7 +868,7 @@ export class CharacterRegistry {
                 installed: true,
                 isBuiltin: true,
                 hasOverride: true,
-                overrideFiles: Array.isArray(item.override_files) ? item.override_files : []
+                overrideFiles: Array.isArray(item.override_files) ? item.override_files : (Array.isArray(item.overrideFiles) ? item.overrideFiles : [])
               });
               if (spec.actions.length) {
                 nextMap.set('dazhuang', spec);
@@ -884,7 +884,7 @@ export class CharacterRegistry {
             id: item.id,
             rev: item.rev || 0,
             installed: true,
-            overrideFiles: Array.isArray(item.override_files) ? item.override_files : []
+            overrideFiles: Array.isArray(item.override_files) ? item.override_files : (Array.isArray(item.overrideFiles) ? item.overrideFiles : [])
           });
           if (spec.actions.length) {
             nextMap.set(spec.id, spec);

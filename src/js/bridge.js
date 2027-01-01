@@ -743,7 +743,9 @@ export const bridge = {
     if (hasTauri) {
       return await invoke('delete_character_asset', { charId, relPath, emitEvent: !!emitEvent });
     }
-    return null;
+    // 安卓角色助手保存时删待删素材（feed7 补桥，此前恒 null 静默不删）
+    return androidJsonCall('deleteCharacterAsset',
+      [String(charId || ''), String(relPath || '')], null);
   },
 
   async renameCharacter(charId, name) {
@@ -782,12 +784,22 @@ export const bridge = {
     });
   },
 
-  async openCalibrator(charId = null) { return invokeOr('open_calibrator', { charId }, undefined); },
+  async openCalibrator(charId = null) {
+    if (hasTauri) return await invoke('open_calibrator', { charId });
+    if (hasAndroid && window.PetBridge && window.PetBridge.openCalibrator) {
+      // 安卓全屏 WebView Activity 打开角色助手，返回键关闭回面板（feed7）
+      return window.PetBridge.openCalibrator(String(charId || ''));
+    }
+    throw new Error('当前环境不支持打开角色助手');
+  },
 
   async destroyCalibrator(gen = null) {
     if (hasTauri) {
       const args = Number.isFinite(gen) ? { gen } : {};
       return await invoke('destroy_calibrator', args);
+    }
+    if (hasAndroid && window.PetBridge && window.PetBridge.closePanel) {
+      return window.PetBridge.closePanel();
     }
   },
 

@@ -144,6 +144,8 @@ class PetOverlayService : Service() {
     /** 统一可见性/可触摸判定：只在未隐藏/未被键盘收起时显示（设置页是独立 Activity，不动悬浮窗） */
     private fun applyOverlayVisibility() {
         if (!running) return
+        // 喂食中隐藏桌宠（feed6）：食物小窗立即清场，不留在最上层挡触摸/拖喂计数
+        if (petHidden || imeAutoHidden) clearFeedForHidden()
         web.visibility = if (petHidden || imeAutoHidden) View.GONE else View.VISIBLE
         params.flags = petWindowFlags()
         applyParamsNow()
@@ -360,6 +362,7 @@ class PetOverlayService : Service() {
         val covered = imePx > 0 && (params.y + params.height) > dm.heightPixels - imePx
         if (covered && !imeAutoHidden) {
             imeAutoHidden = true
+            clearFeedForHidden() // 键盘盖住人物同隐藏口径：食物窗清场（feed6）
             if (!petHidden) web.visibility = View.GONE
         } else if (!covered && imeAutoHidden) {
             imeAutoHidden = false
@@ -673,6 +676,11 @@ class PetOverlayService : Service() {
     private var feedHintParams: WindowManager.LayoutParams? = null
     private var draggingFeed: FeedWindow? = null
     @Volatile private var feedGen = 0
+    // 极端个数分批建窗（feed6）：>FEED_SYNC_MAX 件时每帧建一批，gen 变化即中止，
+    // 超时/隐藏/关开关的清场能打断建窗，主线程不冻结不 ANR；个数上限仍用户自设不钳
+    private val feedBuildQueue = ArrayDeque<FeedSpec>()
+    private var feedBuildGen = -1
+    private var feedBuildTotal = 0
 
     private fun feedOverlayParams(w: Int, h: Int, touchable: Boolean = true) =
         WindowManager.LayoutParams(
@@ -859,12 +867,30 @@ class PetOverlayService : Service() {
 
     private fun clearFeedWindowsOnMain() {
         main.removeCallbacks(feedFlightTick)
+        main.removeCallbacks(feedBuildTick)
+        feedBuildQueue.clear()
         for (w in feedWindows.values.toList()) {
             try { wm.removeView(w.view) } catch (_: Exception) {}
         }
         feedWindows.clear()
         draggingFeed = null
         hideFeedHint()
+    }
+
+    /** 隐藏/键盘收起时清食物窗并同步前端中止本局（feed6）：不结算不计数，
+     *  恢复不续局，间隔从中止重计（口径在 feed_logic）。主线程调用。 */
+    private fun clearFeedForHidden() {
+        if (feedWindows.isEmpty() && feedBuildQueue.isEmpty()) return
+        feedGen++
+        clearFeedWindowsOnMain()
+        notifyFeedAbort()
+    }
+
+    private fun notifyFeedAbort() {
+        if (!::web.isInitialized) return
+        try {
+            web.evaluateJavascript("window.__petFeedAbort && window.__petFeedAbort()", null)
+        } catch (_: Exception) {}
     }
 
     private fun feedFail(reason: String): Boolean {
@@ -926,7 +952,7 @@ class PetOverlayService : Service() {
         if (specs.isEmpty()) return feedFail("no-items")
         val gen = ++feedGen
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return applyFeedShowOnMain(specs, petX, petY, petR, hint)
+            return applyFeedShowOnMain(specs, petX, petY, petR, hint, gen)
         }
         // 桥线程同步等主线程建窗结果：建不成如实返回 false 让前端退回画布，
         // 不像 feed4 异步 addView 失败也报成功、食物凭空消失。超时则作废本次并清窗防双份。
@@ -935,7 +961,7 @@ class PetOverlayService : Service() {
         main.post {
             try {
                 ok = if (gen == feedGen && running) {
-                    applyFeedShowOnMain(specs, petX, petY, petR, hint)
+                    applyFeedShowOnMain(specs, petX, petY, petR, hint, gen)
                 } else {
                     feedFail("superseded")
                 }
@@ -951,10 +977,90 @@ class PetOverlayService : Service() {
         return ok
     }
 
-    /** 主线程建/更新食物窗：已存在的 id 保位置（拖过的不被重发打回原点），新 id 喷出，
-     *  不在名单里的移除（已喂掉的）。任一建窗失败整局清掉并返回 false，前端退回画布不双份。 */
+    /** 单件食物建/更新窗：已存在的 id 保位置（拖过的不被重发打回原点），新 id 喷出。 */
+    private fun applyFeedSpec(spec: FeedSpec, dm: android.util.DisplayMetrics, d: Float, nowMs: Long) {
+        val existing = feedWindows[spec.item.id]
+        if (existing != null) {
+            existing.item.kind = spec.item.kind
+            existing.item.sizeDp = spec.item.sizeDp
+            if (existing.flightDone || existing.dragging) {
+                existing.targetCx = existing.centerX()
+                existing.targetCy = existing.centerY()
+                existing.place(existing.centerX(), existing.centerY(), existing.item.sizeDp * d)
+                wm.updateViewLayout(existing.view, existing.params)
+            }
+            existing.view.invalidate()
+        } else {
+            val w = FeedWindow(spec.item)
+            w.targetCx = spec.item.normX * dm.widthPixels
+            w.targetCy = spec.item.normY * dm.heightPixels
+            w.startCx = feedPetX * d
+            w.startCy = feedPetY * d
+            w.bornMs = nowMs - spec.ageMs
+            w.flightDone = spec.ageMs >= 450L
+            w.view = FeedItemView(w)
+            w.params = feedOverlayParams(1, 1)
+            val k = (spec.ageMs / 450f).coerceIn(0f, 1f)
+            val e = 1 - (1 - k) * (1 - k)
+            w.place(
+                w.startCx + (w.targetCx - w.startCx) * e,
+                w.startCy + (w.targetCy - w.startCy) * e,
+                w.item.sizeDp * d * (0.5f + 0.5f * e)
+            )
+            wm.addView(w.view, w.params)
+            feedWindows[w.item.id] = w
+        }
+    }
+
+    private fun finishFeedShow() {
+        lastFeedError = null
+        if (feedWindows.values.any { !it.flightDone && !it.dragging }) {
+            main.removeCallbacks(feedFlightTick)
+            main.post(feedFlightTick)
+        }
+        updateFeedHint()
+    }
+
+    /** 极端个数分批建窗（feed6）：每帧一批、批间查 gen，超时/隐藏/关开关清场
+     *  （feedGen++）即中止剩余建窗；建窗失败整局清掉并通知前端中止，不双份。 */
+    private val feedBuildTick = object : Runnable {
+        override fun run() {
+            if (feedBuildGen != feedGen || !running) {
+                feedBuildQueue.clear()
+                return
+            }
+            val dm = resources.displayMetrics
+            val d = density()
+            val nowMs = System.currentTimeMillis()
+            var n = 0
+            try {
+                while (feedBuildQueue.isNotEmpty() && n < FEED_BUILD_BATCH) {
+                    if (feedBuildGen != feedGen) { feedBuildQueue.clear(); return }
+                    applyFeedSpec(feedBuildQueue.removeFirst(), dm, d, nowMs)
+                    n++
+                }
+            } catch (e: Exception) {
+                feedBuildQueue.clear()
+                clearFeedWindowsOnMain()
+                feedFail("addView: ${e.javaClass.simpleName}: ${e.message}")
+                notifyFeedAbort()
+                return
+            }
+            if (feedBuildQueue.isNotEmpty()) {
+                Log.i("DaZhuangFeed", "feed build ${feedBuildTotal - feedBuildQueue.size}/$feedBuildTotal")
+                main.postDelayed(this, 16L)
+            } else {
+                Log.i("DaZhuangFeed", "feed build done $feedBuildTotal")
+                finishFeedShow()
+            }
+        }
+    }
+
+    /** 主线程建/更新食物窗：不在名单里的移除（已喂掉的）。常规个数同步建完、
+     *  失败返回 false 前端退回画布；极端个数（>FEED_SYNC_MAX）分批异步建、
+     *  先返回 true 受理，失败清场+通知前端中止本局（不退画布防 1000 件挤盒内）。 */
     private fun applyFeedShowOnMain(
-        specs: List<FeedSpec>, petX: Float, petY: Float, petR: Float, hint: String
+        specs: List<FeedSpec>, petX: Float, petY: Float, petR: Float, hint: String, gen: Int
     ): Boolean {
         feedPetX = petX
         feedPetY = petY
@@ -966,55 +1072,24 @@ class PetOverlayService : Service() {
         for (w in feedWindows.values.toList()) {
             if (w.item.id !in keepIds) removeFeedWindow(w)
         }
+        main.removeCallbacks(feedBuildTick)
+        feedBuildQueue.clear()
+        if (specs.size > FEED_SYNC_MAX) {
+            feedBuildGen = gen
+            feedBuildTotal = specs.size
+            feedBuildQueue.addAll(specs)
+            lastFeedError = null
+            feedBuildTick.run() // 首批立即建，其余每帧一批
+            return true
+        }
         val nowMs = System.currentTimeMillis()
         try {
-            for (spec in specs) {
-                val existing = feedWindows[spec.item.id]
-                if (existing != null) {
-                    existing.item.kind = spec.item.kind
-                    existing.item.sizeDp = spec.item.sizeDp
-                    if (existing.flightDone || existing.dragging) {
-                        // 保当前位置，只按新大小重定窗口
-                        existing.targetCx = existing.centerX()
-                        existing.targetCy = existing.centerY()
-                        existing.place(
-                            existing.centerX(), existing.centerY(),
-                            existing.item.sizeDp * d
-                        )
-                        wm.updateViewLayout(existing.view, existing.params)
-                    }
-                    existing.view.invalidate()
-                } else {
-                    val w = FeedWindow(spec.item)
-                    w.targetCx = spec.item.normX * dm.widthPixels
-                    w.targetCy = spec.item.normY * dm.heightPixels
-                    w.startCx = feedPetX * d
-                    w.startCy = feedPetY * d
-                    w.bornMs = nowMs - spec.ageMs
-                    w.flightDone = spec.ageMs >= 450L
-                    w.view = FeedItemView(w)
-                    w.params = feedOverlayParams(1, 1)
-                    val k = (spec.ageMs / 450f).coerceIn(0f, 1f)
-                    val e = 1 - (1 - k) * (1 - k)
-                    w.place(
-                        w.startCx + (w.targetCx - w.startCx) * e,
-                        w.startCy + (w.targetCy - w.startCy) * e,
-                        w.item.sizeDp * d * (0.5f + 0.5f * e)
-                    )
-                    wm.addView(w.view, w.params)
-                    feedWindows[w.item.id] = w
-                }
-            }
+            for (spec in specs) applyFeedSpec(spec, dm, d, nowMs)
         } catch (e: Exception) {
             clearFeedWindowsOnMain()
             return feedFail("addView: ${e.javaClass.simpleName}: ${e.message}")
         }
-        lastFeedError = null
-        if (feedWindows.values.any { !it.flightDone && !it.dragging }) {
-            main.removeCallbacks(feedFlightTick)
-            main.post(feedFlightTick)
-        }
-        updateFeedHint()
+        finishFeedShow()
         return true
     }
 
@@ -1119,6 +1194,10 @@ class PetOverlayService : Service() {
         const val ACTION_QUIT = "com.dazhuang.pet.QUIT"
 
         const val AUDIO_POLL_MS = 500L
+
+        // 喂食建窗（feed6）：常规个数同步建、极端个数分批异步建防主线程冻结/ANR
+        const val FEED_SYNC_MAX = 64
+        const val FEED_BUILD_BATCH = 24
 
         @Volatile
         var running = false

@@ -336,16 +336,18 @@ export async function boot() {
   bindEvents();
   watchViewport();
   if (IS_MAIN) {
-    await bridge.registerHotkey(S.cfg.pet.hide_key).catch(() => false);
-    if (S.cfg.pet.shot_enabled && S.cfg.pet.shot_key) {
-      bridge.registerShotHotkey(S.cfg.pet.shot_key).catch(() => false);
-    } else {
-      bridge.registerShotHotkey('').catch(() => false);
-    }
-    if (S.cfg.pet.stash_enabled !== 0 && S.cfg.pet.stash_key) {
-      bridge.registerStashHotkey(S.cfg.pet.stash_key).catch(() => false);
-    } else {
-      bridge.registerStashHotkey('').catch(() => false);
+    // 不同文件夹多开时全局快捷键先到先得：后开的实例注册失败自动让位
+    // 不崩，明确提示改键（同一文件夹仍单实例，不会自己跟自己抢）
+    const hotkeyFails = [];
+    const bindKey = async (accel, register, name) => {
+      const ok = await register(accel).catch(() => false);
+      if (accel && !ok) hotkeyFails.push(`${name} ${accel}`);
+    };
+    await bindKey(S.cfg.pet.hide_key, a => bridge.registerHotkey(a), '隐藏');
+    await bindKey(S.cfg.pet.shot_enabled ? S.cfg.pet.shot_key : '', a => bridge.registerShotHotkey(a), '截图');
+    await bindKey(S.cfg.pet.stash_enabled !== 0 ? S.cfg.pet.stash_key : '', a => bridge.registerStashHotkey(a), '暂存');
+    if (hotkeyFails.length) {
+      engine.setOSD('info', `快捷键已被其他大壮或程序占用，本实例自动让位：${hotkeyFails.join('、')}（可在设置里改键）`, 0, 4);
     }
     // 启动时按配置补齐额外的大壮：旧实现只在面板下发 patch 时创建，
     // pet.ini 里 instances=2 重启后一只都不会多出来

@@ -34,6 +34,14 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Pet" />
 
+        <activity
+            android:name="com.dazhuang.pet.CalibratorActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Pet" />
+
         <service
             android:name="com.dazhuang.pet.PetOverlayService"
             android:exported="false"

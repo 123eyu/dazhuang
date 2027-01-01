@@ -18,21 +18,25 @@ fn strip_bom(s: &str) -> &str {
 }
 
 fn fallback_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(dir) = std::env::var("APPDATA") {
-            return PathBuf::from(dir).join("DaZhuang").join("pet.ini");
+    // 按 exe 文件夹哈希分子目录（instance::fallback_root）：两个不可写
+    // 文件夹的实例不再共用一份 pet.ini，characters/stash/vault 随配置
+    // 目录一并隔离。旧版共用位置有配置而新位置没有时迁一份过来，
+    // 升级后设置不丢；之后各实例写各的。
+    let path = crate::instance::fallback_root().join("pet.ini");
+    if !path.exists() {
+        let legacy = path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|root| root.join("pet.ini"));
+        if let Some(legacy) = legacy.filter(|l| l.exists()) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy, &path);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library/Application Support/DaZhuang")
-                .join("pet.ini");
-        }
-    }
-    PathBuf::from("pet.ini")
+    path
 }
 
 fn file_writable(path: &Path) -> bool {

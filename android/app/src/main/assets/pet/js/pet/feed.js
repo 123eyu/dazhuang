@@ -272,8 +272,12 @@ export function updateFeed(t) {
   if (!IS_MAIN || !S.cfg) return;
   const enabled = feedEnabled();
   if (!enabled && st.phase === 'idle' && !st.items.length && !st.nextAt) return;
-  const ev = feedStep(st, t, { enabled, params: params(), allowed: !blockReason() });
+  // 隐藏/全屏自动隐藏即中止本局（feed6）：食物小窗立即清场不挡触摸，
+  // 不结算不计数，恢复不续局、间隔从中止重计（口径见 feed_logic）
+  const suspended = !!(S.hidden || S.autoHidden);
+  const ev = feedStep(st, t, { enabled, params: params(), allowed: !blockReason(), suspended });
   if (ev === 'spray') onSpray(t);
+  else if (ev === 'abort') { dragItem = null; screenDrag = null; syncItems(); clearScreenLayer(); }
   else if (ev === 'timeout') { dragItem = null; screenDrag = null; settle('feedlose', t); }
   else if (!enabled) { dragItem = null; screenDrag = null; syncItems(); clearScreenLayer(); }
   else if (DESKTOP() && st.phase === 'active') pollScreenDrag(t);
@@ -288,8 +292,16 @@ export function updateFeed(t) {
 /** 安卓原生全屏层拖喂回调：食物拖到身体松手，原生已判定命中，这里结算计数。 */
 if (typeof window !== 'undefined') {
   window.__petFeedDrop = id => {
-    if (st.phase !== 'active') return;
+    if (st.phase !== 'active' || S.hidden || S.autoHidden) return;
     onFed(feedOne(st, Number(id), now(), params().intervalMin), now());
+  };
+  // 原生侧隐藏/键盘收起已先清食物窗时同步中止状态机（feed6），防超时后台词结算
+  window.__petFeedAbort = () => {
+    if (st.phase !== 'active') return;
+    const t = now();
+    feedStep(st, t, { enabled: feedEnabled(), params: params(), allowed: false, suspended: true });
+    dragItem = null; screenDrag = null;
+    syncItems(); clearScreenLayer();
   };
 }
 
