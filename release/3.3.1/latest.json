@@ -1,0 +1,17 @@
+{
+  "version": "3.3.1",
+  "notes": "3.3.1：暂存箱/密码本/截图标注/系统命令/喂食互动/多开，Windows 便携 exe / NSIS / MSI 与 Android APK 同步更新",
+  "pub_date": "2027-01-01T13:13:09Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "DaZhuang-Setup.exe",
+      "sha256": "59a6875839e5e175ce8dce68eda099018f30b3aae3db8c84a4d99eb4ca86a55b",
+      "size": 17301820
+    },
+    "android": {
+      "url": "DaZhuang.apk",
+      "sha256": "3d4526e6bbc31479a2e7ea8145e4ba5c8481e4abf27e831d9a8c66c70ef3cc9d",
+      "size": 14938972
+    }
+  }
+}
