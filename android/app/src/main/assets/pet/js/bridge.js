@@ -269,7 +269,29 @@ export const bridge = {
 
   async fxHide() { await voidInvoke('fx_hide', undefined); },
 
+  // 喂食拖拽防选中文字：光标在食物上/拖拽中临时取消 fx 层穿透接管鼠标
+  async fxSetIgnore(ignore) { await voidInvoke('fx_set_ignore', { ignore: !!ignore }); },
+
   async fxSend(payload) { await voidInvoke('fx_send', { payload }); },
+
+  // 安卓喂食全屏层：原生全屏透明窗画食物、拖喂回调 __petFeedDrop；
+  // 返回 false 表示原生不支持（无 TouchableRegion 穿透），前端退回画布内散落
+  feedScreenShow(json) {
+    if (hasAndroid && window.PetBridge && window.PetBridge.feedScreenShow) {
+      try { return !!window.PetBridge.feedScreenShow(json); } catch (_) { return false; }
+    }
+    return false;
+  },
+  feedScreenPet(x, y, r) {
+    if (hasAndroid && window.PetBridge && window.PetBridge.feedScreenPet) {
+      try { window.PetBridge.feedScreenPet(x | 0, y | 0, r | 0); } catch (_) {}
+    }
+  },
+  feedScreenClear() {
+    if (hasAndroid && window.PetBridge && window.PetBridge.feedScreenClear) {
+      try { window.PetBridge.feedScreenClear(); } catch (_) {}
+    }
+  },
 
   async fxTakePending() { return tryInvoke('fx_take_pending', undefined, []); },
 

@@ -465,6 +465,8 @@ export const DEFAULTS = {
     lowbatt_pct: 20,
     // 双击 Ctrl 找我：两次按下间隔上限（毫秒），默认 400，上限自设不钳制
     findme_gap_ms: 400,
+    // 喂食喷洒（默认关，互动页开关开启）：间隔分钟/喷出个数/时限秒，上限自设不钳制
+    feed_interval_min: 10, feed_count: 8, feed_limit_sec: 60,
     loop: DEFAULT_LOOP.slice(),
     action_order: ACTIONS.map(a => a[0]),
     hide_key: 'Ctrl+Alt+H', clip: 1, music: 1, remember: 1, right_click: 1,
@@ -512,7 +514,7 @@ export const DEFAULTS = {
     // 头部互动（戳/按压/摸头/连戳）：开关、阈值、自定义台词、动作槽覆盖
     interact: defaultInteractConfig()
   },
-  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0, shots: 0, power: 0, lowbatt: 0, findme: 0 },
+  stat: { date: '', touch: 0, keys: 0, secs: 0, total: 0, poke: 0, pet: 0, press: 0, cry: 0, shots: 0, power: 0, lowbatt: 0, findme: 0, feed: 0, feedwin: 0, catch: 0, grab: 0, throw: 0, land: 0 },
   chars: {},
   ring: [],
   inst: {}
@@ -531,7 +533,7 @@ const BOOL_KEYS = new Set(['follow', 'pin', 'seq', 'clip', 'music', 'remember',
   'sock_black', 'autostart', 'right_click', 'key_log', 'pin_topmost', 'beta_update',
   'taskbar_guard', 'zzz', 'snap_edge', 'peek_folder', 'ring_menu', 'shot_enabled', 'summon_menu', 'inst_collide', 'perf_mode', 'dev_overlay',
   'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused', 'stash_middle', 'stash_ring', 'stash_direct_paste', 'hover_info']);
-const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'findme_gap_ms', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max',
+const NUM_KEYS = new Set(['ver', 'x', 'y', 'scale', 'hip', 'music_peak', 'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'findme_gap_ms', 'hover_info_secs', 'vault_lock_mins', 'vault_clip_secs', 'stash_text_max', 'stash_image_max', 'feed_interval_min', 'feed_count', 'feed_limit_sec',
   'backlight', 'instances', 'panel_w', 'panel_h', 'panel_x', 'panel_y']);
 const LIST_KEYS = new Set(['loop', 'action_order', 'char_order']);
 
@@ -800,7 +802,13 @@ export function loadConfig(text, availableKeys) {
     shots: parseInt(st.shots || '0', 10) || 0,
     power: parseInt(st.power || '0', 10) || 0,
     lowbatt: parseInt(st.lowbatt || '0', 10) || 0,
-    findme: parseInt(st.findme || '0', 10) || 0
+    findme: parseInt(st.findme || '0', 10) || 0,
+    feed: parseInt(st.feed || '0', 10) || 0,
+    feedwin: parseInt(st.feedwin || '0', 10) || 0,
+    catch: parseInt(st.catch || '0', 10) || 0,
+    grab: parseInt(st.grab || '0', 10) || 0,
+    throw: parseInt(st.throw || '0', 10) || 0,
+    land: parseInt(st.land || '0', 10) || 0
   };
 
   cfg.reminders = [];
@@ -1085,6 +1093,9 @@ export function serializeConfig(cfg) {
   push('power_hold', String(normalizePowerHold(p.power_hold)));
   push('lowbatt_pct', String(normalizeLowbattPctCfg(p.lowbatt_pct)));
   push('findme_gap_ms', String(Number.isFinite(Number(p.findme_gap_ms)) && Number(p.findme_gap_ms) > 0 ? Number(p.findme_gap_ms) : 400));
+  push('feed_interval_min', String(Number.isFinite(Number(p.feed_interval_min)) && Number(p.feed_interval_min) > 0 ? Number(p.feed_interval_min) : 10));
+  push('feed_count', String(Number.isFinite(Number(p.feed_count)) && Number(p.feed_count) > 0 ? Math.round(Number(p.feed_count)) : 8));
+  push('feed_limit_sec', String(Number.isFinite(Number(p.feed_limit_sec)) && Number(p.feed_limit_sec) > 0 ? Number(p.feed_limit_sec) : 60));
   push('pin_topmost', p.pin_topmost ? '1' : '0');
   push('music_peak', (Number.isFinite(Number(p.music_peak)) ? Number(p.music_peak) : 0.003).toFixed(5));
   push('skin', p.skin || DEFAULT_SKIN);
@@ -1128,6 +1139,12 @@ export function serializeConfig(cfg) {
   lines.push(`power = ${cfg.stat.power | 0}`);
   lines.push(`lowbatt = ${cfg.stat.lowbatt | 0}`);
   lines.push(`findme = ${cfg.stat.findme | 0}`);
+  lines.push(`feed = ${cfg.stat.feed | 0}`);
+  lines.push(`feedwin = ${cfg.stat.feedwin | 0}`);
+  lines.push(`catch = ${cfg.stat.catch | 0}`);
+  lines.push(`grab = ${cfg.stat.grab | 0}`);
+  lines.push(`throw = ${cfg.stat.throw | 0}`);
+  lines.push(`land = ${cfg.stat.land | 0}`);
   for (const cid of Object.keys(cfg.chars || {})) {
     const cs = cfg.chars[cid];
     if (!cs) continue;

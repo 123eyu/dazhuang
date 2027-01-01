@@ -14,6 +14,8 @@ import { unionBoxes } from '../shared/android_crop.js';
 import { interactPointerDown, interactPointerMove, interactPointerUp, interactCancel, interactSuppressDrag, interactReleaseSuppressDragIfFar, interactPressDragThreshold, interactGesture } from './interact.js';
 import { holdBaseline, holdMoveCancels } from '../shared/ring_hold.js';
 import { devOverlayOn } from '../shared/dev_overlay.js';
+import { feedPointerDown, feedPointerMove, feedPointerUp } from './feed.js';
+import { eventInteract } from './react_common.js';
 
 // ---------- 吸附屏幕边缘偷看 ----------
 // 多屏拼接时，相邻两块屏幕之间的公共接缝不是真正的屏幕外边，贴边偷看应避开接缝，
@@ -380,6 +382,7 @@ export function activateDragMotion(t = now(), cursor = null) {
   const dragAct = engine.resolveBinding('drag');
   // 切换拎起姿态关闭交叉淡入，消除待机与旋转挣扎姿态重影导致的左右闪烁
   if (!S.remind && dragAct) engine.setAction(dragAct, t, { dwell: 1e9, dur: 0 });
+  eventInteract('grab', t, { fx: 'grab', stat: 'grab' });
   updateAndroidCropNow(); // 静态并集裁切，拖拽起手不改变窗口尺寸
   // 移动端禁止拖拽旋转外扩：扩窗会让悬浮窗在拖拽中反复改尺寸/位置（实机表现为人物
   // 甩到手指之外、满屏乱跑），与「拖拽全程窗口尺寸不变」的移动端约束冲突
@@ -394,6 +397,8 @@ export function onPointerDown(e) {
   if (now() - (S.clipHandledAt || 0) < 0.25) return;
   // 重入守卫（M15）：第二指/重复事件不重置 dragSeq/grab/hold、不重复计 touch
   if (S.dragging) return;
+  // 喂食喷洒中按住物件 = 拖物件喂食，优先于拖宠/头部互动（身体互动不误触）
+  if (feedPointerDown(e)) return;
   if (S.ring) closeRing();
   if (S.show) return;
   if (S.clipText) {
@@ -552,6 +557,7 @@ export function clearDragRaf(flush = false) {
 }
 
 export function onPointerMove(e) {
+  if (feedPointerMove(e)) return;
   if (S.dragging && S.dragPointerId !== null && e.pointerId !== undefined
     && e.pointerId !== S.dragPointerId) return;
   if (S.dragging) interactPointerMove(e);
@@ -691,6 +697,7 @@ export function onPointerCancel() {
   abortDrag();
 }
 export function onPointerUp(e) {
+  if (feedPointerUp()) return;
   if (e && S.dragging && S.dragPointerId !== null && e.pointerId !== undefined
     && e.pointerId !== S.dragPointerId) return;
   if (S.ring) {
@@ -954,6 +961,7 @@ export function dragVelocity(releaseT) {
 
 export function startThrow(vx, vy) {
   S.snapHold = null;
+  eventInteract('throw', now(), { fx: 'throw', stat: 'throw' });
   if (bridge.isAndroid()) {
     // 移动端台球滑动（interact.40）：无重力直线滑、四边可见边缘反射、摩擦停下。
     // 速度来自松手滑动速度，总速钳到 THROW_MAX 防穿墙；桌面抛飞保持原样。
@@ -1107,6 +1115,7 @@ export function updatePhysics(t) {
         p.touch = t;
         const [fx, fy] = engine.feetPoint();
         engine.addFx('dust', fx, fy);
+        eventInteract('land', t, { fx: 'land', stat: 'land' });
         const landAct = engine.resolveBinding('throwLand');
         if (landAct) {
           engine.setAction(landAct, t, { dwell: 1e9 });
@@ -1147,6 +1156,7 @@ export function updatePhysics(t) {
 export function finishThrow() {
   if (bridge.isAndroid()) {
     // 台球滑动停下：就停在当前位置，不落回底边；恢复日常动作并收缩裁切
+    eventInteract('land', now(), { fx: 'land', stat: 'land' });
     S.phys = null;
     engine.phys = false;
     engine.squashK = 1;

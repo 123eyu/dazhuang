@@ -7,7 +7,7 @@ import { shotReactEvent, shotReactExpired, shotReactAllowed, resolveShotAction }
 import { createPowerState, stepPower } from '../shared/power_react.js';
 import { createFindmeState, stepFindme, normalizeFindmeGapMs } from '../shared/findme_logic.js';
 import { currentScale } from './geometry.js';
-import { interactCfg as reactCfg, baseInteractFlags, bumpStat, sayInteract, hardStateBusy } from './react_common.js';
+import { interactCfg as reactCfg, baseInteractFlags, bumpStat, sayInteract, hardStateBusy, eventInteract } from './react_common.js';
 import { layoutNow } from './seat.js';
 import { pickUserLoopAction, wakeTick } from './main.js';
 import { remindStartGate, pickDueReminder, throwLaunchAllowed } from '../shared/remind_logic.js';
@@ -304,6 +304,7 @@ export function startRemind(r) {
   S.remind = { id: r.id, text: r.text, daily: r.daily, phase: 'board', t0: now(), cycleT0: 0, launched: false, consumed: false };
   engine.remind = true;
   engine.setBoard(r.text, REMIND_SHOW);
+  eventInteract('remind', now(), { fx: 'remind' }); // 默认台词空，只举牌；用户加了才弹气泡
   const boardAct = engine.resolveBinding('remindBoard');
   engine.setAction(boardAct || engine.act, now(), { dwell: 1e9 });
   // 不在展示开始就消费（M16）：举牌完整展示完或用户取消后才 mark，

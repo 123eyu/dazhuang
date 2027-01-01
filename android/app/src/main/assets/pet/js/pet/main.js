@@ -8,8 +8,9 @@ import { setHidden, reportInstState, recordInstState, dockPetForPanel, layoutNow
 import { openRing, updateRingCursor, syncDragSpinPad, finishRingDrag, ringItems } from './ring.js';
 import { exitPeek, maybeSnapEdge, updatePeek, onFolderNew, onSummon, updateCollide, onPointerDown, onPointerMove, pollDragCursor, onPointerUp, onPointerCancel, abortDrag, cancelHold, watchViewport, updatePhysics } from './physics.js';
 import { onKey, onVolume, onAudio, stopMusic, onClip, endRemind, updateThrowMirror, throwGuardActive, updateRemind, onShotReact, onPowerState, onCtrlTap, updateReact } from './reactions.js';
+import { updateFeed, feedManualSpray, feedStatusInfo, feedActive, feedDragging, feedDragHint } from './feed.js';
 import { updateInteract, interactHeadPress, interactHoverMove, interactCancel, interactResetForReload, interactCfg, isInteractPausingSwitch } from './interact.js';
-import { hardStateBusy } from './react_common.js';
+import { hardStateBusy, eventInteract } from './react_common.js';
 import { applyReminderOps } from '../shared/save_merge.js';
 import { pickDistinct } from '../shared/inst_dedup.js';
 import { applyInstCollidePatch } from '../shared/inst_collide.js';
@@ -20,6 +21,7 @@ import { statSaveDue, snapshotUnchanged, persistDelaySec } from '../shared/persi
 import { CROP_MARGIN, visibleBoxRect, unionBoxes } from '../shared/android_crop.js';
 import { stashEntryAction, visibleAnchorRect, shouldShowStashOsd, dropInAccept, dropBadgePos } from '../shared/stash_logic.js';
 import { createHoverInfoState, stepHoverInfo, headHoldAction } from '../shared/hover_info.js';
+import { resolveInteractSlot } from '../shared/interact_logic.js';
 
 // 只有桌面端常驻旋转留白；移动端每帧扩窗会让悬浮窗在拖拽中抖动、偏离手指
 engine._onDragSpinPadSync = () => { if (bridge.isDesktop()) syncDragSpinPad(true); };
@@ -73,10 +75,15 @@ function reportStashAnchor() {
 // 悬停系统信息窗：静止悬停达阈值弹出，移开/点击关闭；仅悬停或显示期间轮询光标（0.25s），非常驻
 const _hoverInfo = createHoverInfoState();
 let _hoverInfoRect = null, _hoverInfoPollAt = 0, _hoverInfoClicked = false;
+// feed5：文件拖拽悬停在可见像素上（drop-hover on，暂存提示亮的同源状态）
+// 期间抑制悬停系统信息窗——拖图停留不是静止悬停，停 >3s 不得误开；
+// 已开的由 blocked 分支 stepHoverInfo 关闭，拖离后 stillSince 已重置、
+// 计时重新起算不立即弹。状态由下方拖放事件维护（拖离/松手清零）。
+let _dropHoverOn = false;
 function updateHoverInfo(t) {
   if (!IS_MAIN || !bridge.isDesktop() || !S.cfg) return;
   const enabled = bridge.info && bridge.info.platform === 'windows' && S.cfg.pet.hover_info !== 0;
-  const hoverBlocked = () => !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys);
+  const hoverBlocked = () => !!(S.hidden || S.fullscreen || S.dragging || S.ring || S.phys || _dropHoverOn);
   const blocked = hoverBlocked();
   if (!enabled || blocked || _hoverInfoClicked || (!S.hoverInside && !_hoverInfo.open)) {
     const act = stepHoverInfo(_hoverInfo, { t, inside: !!S.hoverInside, x: 0, y: 0, enabled, blocked, clicked: _hoverInfoClicked, overInfo: false, threshold: S.cfg.pet.hover_info_secs });
@@ -922,19 +929,93 @@ export function bindEvents() {
         dropBadge.style.top = pos.top + 'px';
       } catch (_) { /* 定位失败保留上次位置，提示仍可见 */ }
     };
-    const showDropBadge = on => {
+    // feed5 拖图接住：悬停到可见像素（暂存提示亮）即切 catch 绑定动作
+    // （双手接住），只切动作、不刷台词不计统计；松手入箱成功才由
+    // fireCatch 弹台词+统计+特效。拖离恢复悬停前动作，期间被外部
+    // （提醒/拖拽/预览等）切走则不拽回。
+    let catchHover = null; // {act, prev, remain}，prev=null 表示悬停前已是接住动作
+    let catchRestoreTimer = 0;
+    let lastCatchFireAt = 0;
+    const cancelCatchRestore = () => {
+      if (catchRestoreTimer) { clearTimeout(catchRestoreTimer); catchRestoreTimer = 0; }
+    };
+    const endCatchHover = (keep) => {
+      cancelCatchRestore();
+      if (!catchHover) return;
+      const h = catchHover;
+      catchHover = null;
+      if (engine.act !== h.act) return; // 已被外部接管，不拽回旧动作
+      if (keep) { engine.dwellUntil = now() + 3; return; } // 入箱成功保持接住，与 eventInteract dwell 同口径
+      if (h.prev && engine.hasAction(h.prev)) {
+        engine.setAction(h.prev, now(), { dwell: Math.max(1.5, h.remain) });
+      } else {
+        engine.dwellUntil = Math.min(engine.dwellUntil, now() + 1.5);
+      }
+    };
+    // 拖离延后恢复：松手时 drop-hover off/drag-leave 可能先于 drop-result/
+    // drag-drop 到达，立即恢复再被入箱成功切回会闪一下；延后窗口内入箱
+    // 成功由 endCatchHover(true) 接管，重新悬停取消恢复、保留原返回目标。
+    const scheduleCatchRestore = () => {
+      if (!catchHover || catchRestoreTimer) return;
+      catchRestoreTimer = setTimeout(() => { catchRestoreTimer = 0; endCatchHover(false); }, 400);
+    };
+    const enterCatchHover = () => {
+      if (!IS_MAIN || catchHover) return;
+      if (S.hidden || S.autoHidden || S.dragging || S.phys || S.remind || S.show
+        || S.peek || S.ring || S.hoverPreview || (S.react && S.react.active)) return;
+      const cfg = interactCfg();
+      if (!cfg.enabled || cfg.catch === 0) return;
+      const act = resolveInteractSlot(
+        { catch: cfg.actions.catch, ...(S.charSpec && S.charSpec.bindings) },
+        id => engine.hasAction(id), 'catch');
+      if (!act) return;
+      const t = now();
+      if (engine.act === act) { catchHover = { act, prev: null, remain: 0 }; return; }
+      const remain = engine.dwellUntil - t;
+      catchHover = { act, prev: engine.act, remain: (remain > 0 && remain < 3600) ? remain : 4 };
+      S.shyActive = false;
+      S.shyUntil = 0;
+      engine.setAction(act, t, { dwell: 6 });
+    };
+    // 入箱成功统一入口：Windows 主路径 drop-result 与 tauri drag-drop 兜底
+    // 同口径弹台词+统计+特效；两路径同一次落点都到时只计一次。
+    const fireCatch = () => {
+      const t = Date.now();
+      if (t - lastCatchFireAt < 800) return;
+      lastCatchFireAt = t;
+      eventInteract('catch', now(), { fx: 'catch', stat: 'catch', slot: 'catch', dur: 2.6 });
+    };
+    let dropBadgeStash = false; // 当前提示是暂存拖放（非喂食提示），catch 悬停只认它
+    const showDropBadge = (on, text, stash = false) => {
+      if (on && text) dropBadge.textContent = text;
+      if (on) {
+        dropBadgeStash = !!stash;
+        if (stash) cancelCatchRestore(); // 重新悬停：取消待恢复，保留原返回目标
+        else scheduleCatchRestore(); // 喂食提示接管：接住动作延后恢复
+      }
       if (on && !dropBadgeOn) {
         dropBadgeOn = true;
         dropBadge.style.display = 'block';
         placeDropBadge();
         // 动作切换/头部移动时气泡跟随脑袋；只在提示期间低频重定位
-        dropBadgeTimer = setInterval(placeDropBadge, 120);
+        dropBadgeTimer = setInterval(() => {
+          placeDropBadge();
+          if (!dropBadgeStash) return;
+          if (catchHover) {
+            // 悬停期间保持接住姿势不被轮换抽走；被外部切走则不再续
+            if (engine.act === catchHover.act) {
+              engine.dwellUntil = Math.max(engine.dwellUntil, now() + 5);
+            }
+          } else enterCatchHover(); // 硬状态结束/开关打开后仍悬停则补切
+        }, 120);
+        if (dropBadgeStash) enterCatchHover();
       } else if (!on && dropBadgeOn) {
         dropBadgeOn = false;
         dropBadgeOffAt = Date.now();
         dropBadge.style.display = 'none';
         clearInterval(dropBadgeTimer);
         dropBadgeTimer = 0;
+        scheduleCatchRestore(); // 拖离/松手：延后恢复（入箱成功会接管取消）
       }
     };
     // stash12：Windows 提示只由 drop-hover（可见像素命中）驱动，
@@ -942,18 +1023,23 @@ export function bindEvents() {
     const _isWin = !!(bridge.info && bridge.info.platform === 'windows');
     if (!_isWin) {
       bridge.on('tauri://drag-enter', () => {
-        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true);
+        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true, '松开存到暂存区', true);
       });
       bridge.on('tauri://drag-over', () => {
-        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true);
+        if (S.cfg && S.cfg.pet.stash_enabled !== 0) showDropBadge(true, '松开存到暂存区', true);
       });
     }
-    bridge.on('tauri://drag-leave', () => showDropBadge(false));
+    bridge.on('tauri://drag-leave', () => { _dropHoverOn = false; showDropBadge(false); });
     // 外部拖拽悬停（stash11）：轮询在光标进入桌宠矩形时取消穿透并通知，
     // OLE 拖放目标选中前先给可见提示；拖离/松手关闭
     bridge.on('drop-hover', p => {
       if (p && p.label && p.label !== LABEL) return;
-      showDropBadge(!!(p && p.on) && S.cfg && S.cfg.pet.stash_enabled !== 0);
+      _dropHoverOn = !!(p && p.on); // feed5：拖拽悬停期间抑制 sysinfo（提示亮不亮都算）
+      // 喂食拖拽与暂存拖放彻底分开：拖食物到身上提示 feeddrag 台词（默认「爸爸喂我」），
+      // 喂食进行中绝不亮「松开存到暂存区」
+      if (feedDragging()) { const hint = feedDragHint(); showDropBadge(!!(p && p.on) && !!hint, hint); return; }
+      if (feedActive()) { showDropBadge(false); return; }
+      showDropBadge(!!(p && p.on) && S.cfg && S.cfg.pet.stash_enabled !== 0, '松开存到暂存区', true);
     });
     bridge.on('tauri://drag-drop', async p => {
       // stash13：Windows 落点把关——提示亮着（可见像素上）或刚熄灭宽限内才入箱，
@@ -961,14 +1047,19 @@ export function bindEvents() {
       const accept = !_isWin || dropInAccept({
         badgeOn: dropBadgeOn, badgeOffAtMs: dropBadgeOffAt, nowMs: Date.now(),
       });
+      _dropHoverOn = false;
       showDropBadge(false);
       dropBadgeOffAt = 0;
-      if (!accept) return;
-      if (!S.cfg || S.cfg.pet.stash_enabled === 0) return;
+      if (!accept) { endCatchHover(false); return; }
+      if (!S.cfg || S.cfg.pet.stash_enabled === 0) { endCatchHover(false); return; }
       const paths = (p && (p.paths || (p.payload && p.payload.paths))) || [];
-      if (!paths.length) return;
-      const res = await bridge.stashAddFiles(paths);
+      if (!paths.length) { endCatchHover(false); return; }
+      cancelCatchRestore(); // 落点已确认，等入箱结果再决定保持/恢复接住动作
+      const res = await bridge.stashAddFiles(paths).catch(() => null);
+      endCatchHover(!!(res && res.added > 0));
       if (res && res.added > 0) {
+        // 拖图接住互动：台词默认「爸爸放心交给我吧」可自定义，动作可绑双手接住图
+        fireCatch();
         let msg = `已暂存 ${res.added} 张图片`;
         if (res.existing) msg += `，${res.existing} 张已在箱里`;
         if (res.errors && res.errors.length) msg += `，${res.errors.length} 张失败`;
@@ -979,10 +1070,13 @@ export function bindEvents() {
     });
     // stash14：Rust 原生 IDropTarget 落点结果（主路径，不依赖 WebView 事件）
     bridge.on('drop-result', p => {
+      _dropHoverOn = false;
       showDropBadge(false);
       dropBadgeOffAt = 0;
-      if (!p || !p.accepted) return;
+      if (!p || !p.accepted) { endCatchHover(false); return; }
+      endCatchHover(p.added > 0);
       if (p.added > 0) {
+        fireCatch(); // feed5：主路径此前漏触发 catch 台词/统计/特效，与兜底路径统一
         let msg = `已暂存 ${p.added} 张图片`;
         if (p.existing) msg += `，${p.existing} 张已在箱里`;
         if (p.errors && p.errors.length) msg += `，${p.errors.length} 张失败`;
@@ -1254,9 +1348,16 @@ export async function onPanelCmd(p) {
   }
   if (p.cmd === 'stat-request') {
     // 互动页打开期间每 1s 请求，主宠回当前统计（内存值，不等 20s 落盘）
+    // + 喂食诊断状态（开发者模式倒计时/抑制原因，普通模式面板不显示）
     if (IS_MAIN && bridge.isDesktop() && S.cfg && S.cfg.stat) {
       bridge.emit('pet-stat', { ...S.cfg.stat }).catch(() => {});
+      bridge.emit('feed-status', feedStatusInfo()).catch(() => {});
     }
+    return;
+  }
+  if (p.cmd === 'feed-now') {
+    // 开发者模式「立即喷一次」测试按钮（面板仅 dev_overlay 开时露出）
+    if (IS_MAIN) feedManualSpray();
     return;
   }
   if (p.cmd === 'inst-state') {
@@ -1725,6 +1826,7 @@ export function tickInner(tIn) {
   // 打字姿态守护：按键窗口内若动作未切过去或被其它状态打断后恢复，立刻切回打字；超时退出
   if (t < S.typingUntil && !S.reloading && !S.hidden && !S.phys && !S.remind && !S.dragging && !S.show && !S.peek
     && !S.hoverPreview && !(S.react && S.react.active) && typingAct && engine.hasAction(typingAct)) {
+    if (!S.typingActive) eventInteract('typing', t, { fx: 'typing' });
     S.typingActive = true;
     if (engine.act !== typingAct && !engine.blend && !throwGuardActive(t)) {
       S.shyActive = false;
@@ -1764,6 +1866,7 @@ export function tickInner(tIn) {
       if (!S.musicOn) {
         if (S.musicLoudT0 && t - S.musicLoudT0 >= MUSIC_START) {
           S.musicOn = true;
+          eventInteract('music', t, { fx: 'music' });
           S.noteAt = 0;
           if (!throwGuardActive(t)) engine.setAction(musicAct, t, { dwell: 1e9 });
         }
@@ -1777,8 +1880,13 @@ export function tickInner(tIn) {
     }
   }
 
+  // 犯困台词：切入犯困类动作跃迁才说一次
+  const dozeNow = ['doze', 'sleep', 'sleepy'].includes(engine.act);
+  if (dozeNow && !S._dozeWas && !busy) eventInteract('doze', t, { fx: 'doze' });
+  S._dozeWas = dozeNow;
   // 截图/电源互动守护：保持期切绑定动作、到期切回
   updateReact(t, busy);
+  updateFeed(t);
 
   // 吸附边缘偷看：固定待机动作、眨眼更频繁、朝光标歪头
   updatePeek(t);

@@ -2,6 +2,8 @@
 // 所有坐标与尺寸都是桌面物理像素（画布后备尺寸 = 虚拟屏幕物理尺寸）
 import { fallbackIconKind, pathIconCacheKey, decodePathIcon } from './shared/ring_icon.js';
 import { bridge } from './bridge.js';
+import { FEED_BUILTIN_SVG } from './shared/feed_icons.js';
+import { FEED_CUSTOM_PREFIX } from './shared/feed_logic.js';
 
 const canvas = document.getElementById('fx');
 const ctx = canvas.getContext('2d');
@@ -9,7 +11,7 @@ const ctx = canvas.getContext('2d');
 let origin = { x: 0, y: 0 };
 // 分层 scene（M11）：圆环与纸飞机/废纸团互不覆盖，clear 只清指定层；
 // 每层自带 t0，plane-ball 的 ball 阶段单独计时不跳变
-const scenes = { ring: null, fx: null };
+const scenes = { ring: null, fx: null, feed: null };
 let rafId = 0;
 
 const FONT = '"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif';
@@ -491,6 +493,43 @@ function drawBallFly(s, t) {
   return p >= 1;
 }
 
+// ---------- 喂食全屏层：食物散落整个屏幕，穿透不挡桌面 ----------
+const feedImgCache = new Map();
+function feedImage(kind) {
+  let url = '';
+  try { url = localStorage.getItem(FEED_CUSTOM_PREFIX + kind) || ''; } catch (_) { url = ''; }
+  const src = url || FEED_BUILTIN_SVG[kind];
+  const hit = feedImgCache.get(kind);
+  if (hit && hit.src === src) return hit.img;
+  const img = new Image();
+  img.src = src;
+  img.onload = () => scheduleFrame();
+  feedImgCache.set(kind, { src, img });
+  return img;
+}
+function drawFeed(s, t) {
+  const size = s.size || 84;
+  const pet = s.pet ? toLocal(s.pet.x, s.pet.y) : [canvas.width / 2, canvas.height / 2];
+  let animating = false;
+  for (const it of s.items || []) {
+    const target = toLocal(it.x, it.y);
+    const kk = Math.min(1, Math.max(0, (t - (s.t0 || t)) / 650));
+    if (kk < 1) animating = true;
+    const e = 1 - (1 - kk) * (1 - kk);
+    const x = pet[0] + (target[0] - pet[0]) * e;
+    const y = pet[1] + (target[1] - pet[1]) * e - Math.sin(e * Math.PI) * 60;
+    const sc = Math.min(120, Math.max(56, (it.size || size))) * (0.45 + 0.55 * e); // 每局大小随机 56–120px
+    const img = feedImage(it.kind);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.sin((it.id || 0) * 2.3) * 0.3 * (1 - e));
+    if (img.complete && img.naturalWidth) ctx.drawImage(img, -sc / 2, -sc / 2, sc, sc);
+    else { ctx.fillStyle = '#f2a541'; ctx.beginPath(); ctx.arc(0, 0, sc / 2, 0, Math.PI * 2); ctx.fill(); }
+    ctx.restore();
+  }
+  return animating;
+}
+
 function frame() {
   rafId = 0;
   const t = performance.now();
@@ -520,11 +559,12 @@ function frame() {
       }
     }
   }
+  const feedAnimating = scenes.feed ? drawFeed(scenes.feed, t) : false;
   if (scenes.ring) drawRing(scenes.ring, t);
   // 圆环入场展开后处于静止态时不空转 rAF；有鼠标/指令变化时再由 apply() 触发单帧重绘
   const ringAnimating = !!(scenes.ring && (t - scenes.ring.t0 < 200));
   const fxAnimating = !!(scenes.fx && !(scenes.fx.keep && scenes.fx.ballDone));
-  if (ringAnimating || fxAnimating) scheduleFrame();
+  if (ringAnimating || fxAnimating || feedAnimating) scheduleFrame();
 }
 
 function scheduleFrame() {
@@ -537,12 +577,12 @@ function apply(payload) {
   if (payload.w && payload.h) resize(payload.w, payload.h);
   if (payload.type === 'clear') {
     // 只清指定层；旧调用无 layer 时两层都清（兼容）
-    if (payload.layer === 'ring' || payload.layer === 'fx') scenes[payload.layer] = null;
-    else { scenes.ring = null; scenes.fx = null; }
+    if (payload.layer === 'ring' || payload.layer === 'fx' || payload.layer === 'feed') scenes[payload.layer] = null;
+    else { scenes.ring = null; scenes.fx = null; scenes.feed = null; }
     scheduleFrame();
     return;
   }
-  const layer = payload.type === 'ring' ? 'ring' : 'fx';
+  const layer = payload.type === 'ring' ? 'ring' : payload.type === 'feed' ? 'feed' : 'fx';
   const prev = scenes[layer];
   const same = prev && prev.type === payload.type && prev.id === payload.id;
   scenes[layer] = { ...payload, t0: same ? prev.t0 : performance.now(), ballT0: same ? prev.ballT0 : 0 };

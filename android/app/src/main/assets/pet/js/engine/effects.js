@@ -262,6 +262,33 @@ class EffectsMixin {
     ctx.restore();
   }
 
+  // ---------- 喂食物件（喷洒散落，拖到身体喂食） ----------
+  _drawFeedItems(ctx, now) {
+    if (!this.feedItems || !this.feedItems.length) return;
+    const totalH = this.headroom + this.petH;
+    const size = clamp(this.W * 0.27, 36, 132);
+    ctx.save();
+    for (const it of this.feedItems) {
+      // 喷出动画：从身体中心飞到落点（0.45 秒 ease-out）
+      const k = clamp((now - (it.born || 0)) / 0.45, 0, 1);
+      const e = 1 - (1 - k) * (1 - k);
+      const x = (0.5 + (it.x - 0.5) * e) * this.W;
+      const y = (0.55 + (it.y - 0.55) * e) * totalH;
+      const s = size * (it.scale || 1) * (0.5 + 0.5 * e);
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(Math.sin((it.id || 0) * 2.3) * 0.25 * (1 - e));
+      if (it.img && it.img.complete && it.img.naturalWidth) {
+        ctx.drawImage(it.img, -s / 2, -s / 2, s, s);
+      } else {
+        ctx.fillStyle = '#f2a541';
+        ctx.beginPath(); ctx.arc(0, 0, s / 2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
   // ---------- 头部互动粒子（爱心上飘 / 泪珠下落） ----------
   _drawParticles(ctx, now) {
     if (!this.particles || !this.particles.length) return;
