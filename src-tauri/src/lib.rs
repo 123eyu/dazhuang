@@ -2624,10 +2624,23 @@ async fn fx_show(app: AppHandle, state: State<'_, AppState>) -> Result<serde_jso
     Ok(serde_json::json!({ "x": x, "y": y, "w": w, "h": h }))
 }
 
+/// fx 覆盖层穿透开关：喂食光标在食物上/拖拽中临时接管鼠标，
+/// 防止拖拽食物时下层窗口选中文字；其余时间保持穿透不挡桌面。
+#[tauri::command]
+fn fx_set_ignore(app: AppHandle, ignore: bool) {
+    if let Some(win) = app.get_webview_window("fx") {
+        let _ = win.set_ignore_cursor_events(ignore);
+    }
+}
+
 #[tauri::command]
 fn fx_hide(app: AppHandle, state: State<AppState>) {
-    if let Ok(mut pending) = state.pending_fx.lock() {
-        pending.clear();
+    // 分层共存（圆环/特效/喂食全屏层）：还有其他层场景时不藏窗，
+    // 否则关圆环会把进行中的喂食食物一起藏掉（feed2）
+    if let Ok(pending) = state.pending_fx.lock() {
+        if !pending.is_empty() {
+            return;
+        }
     }
     platform::set_fx_hwnd(0);
     if let Some(win) = app.get_webview_window("fx") {
@@ -2664,16 +2677,18 @@ fn fx_send(app: AppHandle, state: State<AppState>, payload: serde_json::Value) {
         let typ = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if typ == "clear" {
             let layer = payload.get("layer").and_then(|v| v.as_str()).unwrap_or("");
-            if layer == "ring" {
-                q.retain(|p| p.get("type").and_then(|v| v.as_str()) != Some("ring"));
+            if layer == "ring" || layer == "feed" {
+                q.retain(|p| p.get("type").and_then(|v| v.as_str()) != Some(layer));
             } else if layer == "fx" {
-                q.retain(|p| p.get("type").and_then(|v| v.as_str()) == Some("ring"));
+                q.retain(|p| matches!(p.get("type").and_then(|v| v.as_str()), Some("ring") | Some("feed")));
             } else {
                 q.clear();
             }
         } else {
-            let is_ring = typ == "ring";
-            q.retain(|p| (p.get("type").and_then(|v| v.as_str()) == Some("ring")) != is_ring);
+            // 同层只留最新一条，异层互不覆盖
+            let layer_of = |t: &str| match t { "ring" => "ring", "feed" => "feed", _ => "fx" };
+            let mine = layer_of(typ);
+            q.retain(|p| layer_of(p.get("type").and_then(|v| v.as_str()).unwrap_or("")) != mine);
             q.push(payload.clone());
         }
     }
@@ -5646,6 +5661,7 @@ pub fn run() {
             destroy_calibrator,
             fx_show,
             fx_hide,
+            fx_set_ignore,
             fx_send,
             fx_take_pending,
             lbutton_down,

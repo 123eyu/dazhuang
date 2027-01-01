@@ -4,7 +4,7 @@ import { harness } from './test_harness.mjs';
 const { ok, count } = harness();
 const panel = fs.readFileSync('src/js/panel/page_interact.js', 'utf8');
 for (const name of ['DESKTOP_ONLY_SWITCHES', 'DESKTOP_ONLY_SLOTS', 'DESKTOP_ONLY_LINES']) {
-  ok(panel.includes(`const ${name} = ['shot', 'findme'];`), `${name} 截图+双击Ctrl桌面专属，电源三项两端显示（stash31）`);
+  ok(panel.includes(`const ${name} = ['shot', 'findme', 'catch'];`), `${name} 截图+双击Ctrl+拖图接住桌面专属，电源三项两端显示（feed4）`);
 }
 const svc = fs.readFileSync('android/app/src/main/java/com/dazhuang/pet/PetOverlayService.kt', 'utf8');
 ok(svc.includes('ACTION_POWER_CONNECTED') && svc.includes('ACTION_POWER_DISCONNECTED')

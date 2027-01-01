@@ -12,8 +12,9 @@ ok(!petMain.includes("document.body.style.outline"), '拖图不再画虚线框')
 ok(petMain.includes('松开存到暂存区') && petMain.includes('dropBadgePos'),
   '提示气泡保留并按脑袋锚点定位');
 ok(petMain.includes('visibleAnchorRect') && petMain.includes('currentVisibleBox()'), '气泡贴可见像素盒（stash14 口径）');
-ok(petMain.includes('setInterval(placeDropBadge, 120)'),
-  '提示期间低频跟随头部，关提示清定时器');
+ok(/dropBadgeTimer = setInterval\(\(\) => \{\s*\n\s*placeDropBadge\(\);/.test(petMain)
+  && petMain.includes('}, 120);'),
+  '提示期间低频跟随头部（feed5 同 tick 保持 catch 接住动作），关提示清定时器');
 {
   // stash14 口径：气泡紧贴可见盒顶边上方、居中于可见盒
   const pos = dropBadgePos({

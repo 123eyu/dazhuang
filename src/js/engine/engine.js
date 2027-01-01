@@ -125,6 +125,7 @@ export class Engine {
     this.osd = null;
     this.say = null;        // 头部互动台词气泡 {text,t0,dur,nx,ny}
     this.particles = [];    // 头部互动粒子（爱心/泪珠），数量克制、播完即清
+    this.feedItems = [];    // 喂食喷洒物件（pet/feed 同步，画进画布并入命中掩膜）
     this.eyeBoxes = new Map(); // act#frameIdx -> 原图坐标眼框（头部判定用）
     this.squashK = 1;
     // 拖拽阻尼单摆物理状态（绕抓取锚点旋转，零平移偏移）
@@ -1990,6 +1991,7 @@ export class Engine {
       music: st.music === true || (Array.isArray(this.notes) && this.notes.length > 0),
       typing: st.typing === true || (Array.isArray(this.bubbles) && this.bubbles.length > 0),
       shot: st.shot === true || on('shot'),
+      findme: on('findme'), feed: on('feed'), feedwin: on('feedwin'), feedlose: on('feedlose'),
       power: st.power === true || on('power'),
       unplug: st.unplug === true || on('unplug'),
       lowbatt: st.lowbatt === true || on('lowbatt'),
@@ -2110,7 +2112,7 @@ export class Engine {
     if (this.portal || this.dragShake > 0.001 || Math.abs(this.dragAngle) > 0.001) return true;
     this._pruneTransientFx(now);
     if (this.bubbles.length || this.notes.length || this.fx.length || this.board || this.osd
-      || this.say || this.particles.length) return true;
+      || this.say || this.particles.length || (this.feedItems && this.feedItems.length)) return true;
     const boardAct = this.resolveBinding ? this.resolveBinding('remindBoard') : null;
     if (!this.remind && (this.act === 'sign' || this.act === boardAct)
       && (this.charId === 'dazhuang' || this.act === 'sign')) {
@@ -2450,6 +2452,7 @@ export class Engine {
       }
     }
 
+    this._drawFeedItems(ctx, now);
     this._drawParticles(ctx, now);
     this._drawSayBubble(ctx, now);
     this._drawOSD(ctx, now);
@@ -2581,6 +2584,16 @@ export class Engine {
       hctx.drawImage(this.stage, -px, -py + this.headroom);
     } else {
       hctx.drawImage(this.stage, 0, this.headroom);
+    }
+    if (this.feedItems && this.feedItems.length) {
+      const totalH = this.headroom + this.petH;
+      const r = Math.max(14, this.W * 0.1);
+      hctx.fillStyle = '#fff';
+      for (const it of this.feedItems) {
+        hctx.beginPath();
+        hctx.arc(it.x * this.W, it.y * totalH, r, 0, Math.PI * 2);
+        hctx.fill();
+      }
     }
     hctx.restore();
     if (!this._hitSmall || this._hitSmall.width !== cols || this._hitSmall.height !== rows) {

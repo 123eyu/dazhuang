@@ -12,7 +12,7 @@ export const PANEL_PET_FIELDS = [
   'right_action', 'stash_enabled', 'stash_text', 'stash_image', 'stash_shot', 'stash_paused',
   'stash_text_max', 'stash_image_max', 'stash_key', 'stash_middle', 'middle_action', 'stash_ring',
   'stash_direct_paste', 'stash_dir', 'findme_gap_ms',
-  'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct',
+  'typing_hold', 'shot_hold', 'power_hold', 'lowbatt_pct', 'feed_interval_min', 'feed_count', 'feed_limit_sec',
   'switch_min', 'switch_max', 'frame_speed', 'sign_phrases', 'interact',
   // 角色维度字段（此前未进 keep 清单，播放节奏保存实际丢失，一并纳入）
   'variant_order', 'hip', 'sock_black', 'action_dur', 'action_dwell', 'action_weight',

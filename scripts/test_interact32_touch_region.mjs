@@ -14,8 +14,9 @@ assert.ok(kt.includes('arrayOf("Landroid/view/ViewTreeObserver")') && !kt.includ
 assert.ok(kt.indexOf('exemptHiddenApi()') < kt.indexOf('addOnComputeInternalInsetsListener'),
   'exemption must run before listener registration');
 
-// 2) 监听挂窗口根视图, addView 之后
-assert.ok(kt.includes('addM.invoke(root.viewTreeObserver, proxy)'), 'listener must be on root');
+// 2) 监听挂窗口根视图, addView 之后（feed4 起函数参数化：桌宠默认 root、食物层传 view）
+assert.ok(kt.includes('addM.invoke(root.viewTreeObserver, proxy)'), 'listener must be on target root view');
+assert.ok(kt.includes('private fun installTouchRegionListener(): Boolean'), 'pet listener root only (feed5 食物独立小窗不再参数化)');
 assert.ok(!kt.includes('addM.invoke(web.viewTreeObserver'), 'listener must not be on web');
 assert.ok(kt.indexOf('wm.addView(root, params)') < kt.indexOf('installTouchRegionListener()', kt.indexOf('wm.addView')),
   'listener install must be after addView');

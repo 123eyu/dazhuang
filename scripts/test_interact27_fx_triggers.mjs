@@ -15,7 +15,7 @@ const NEW = ['vein', 'blush', 'tears', 'steam', 'snow', 'leaves', 'sakura', 'spa
   'breathBubble', 'halo', 'ripple', 'landRing', 'ghost', 'exclaim', 'question'];
 for (const m of NEW) ok(MICRO_FX_MODES.includes(m), `新特效 ${m} 在枚举内`);
 assert.equal(MICRO_FX_MODES.length, 24); bump();
-assert.equal(FX_TRIGGERS.length, 19); // stash8 +shot/power/lowbatt，stash16 +unplug，stash31 +findme bump();
+assert.equal(FX_TRIGGERS.length, 26); // feed4 +catch/grab/throw/hover
 
 // 默认触发合理
 const expectDef = { vein: 'warn', blush: 'pet', tears: 'cry', steam: 'warn', snow: 'always',

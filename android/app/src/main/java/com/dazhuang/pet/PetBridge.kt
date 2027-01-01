@@ -32,7 +32,7 @@ class PetBridge(
 ) {
 
     companion object {
-        const val VERSION = "3.0.1-62-Dev.77"
+        const val VERSION = "3.1.0-1"
         // 更新源统计用 UA：DaZhuang/<版本> (android; <架构>)，便于服务端按平台/版本拆分存量
         val USER_AGENT: String by lazy {
             val arch = when (Build.SUPPORTED_ABIS.firstOrNull()) {
@@ -172,6 +172,23 @@ class PetBridge(
     @JavascriptInterface
     fun setCropRect(x: Int, y: Int, w: Int, h: Int) {
         if (ctx is PetOverlayService) ctx.setCropRect(x, y, w, h)
+    }
+
+    /** 喂食散落（feed5）：每件食物独立小悬浮窗喷满屏、食物外天然穿透、原生拖喂回调 __petFeedDrop。
+     *  返回 false = 服务未运行/无悬浮窗权限等确不可用（原因见 PetOverlayService.lastFeedError），
+     *  前端退回画布内散落。 */
+    @JavascriptInterface
+    fun feedScreenShow(json: String): Boolean =
+        if (ctx is PetOverlayService) ctx.feedScreenShow(json) else false
+
+    @JavascriptInterface
+    fun feedScreenPet(x: Int, y: Int, r: Int) {
+        if (ctx is PetOverlayService) ctx.feedScreenPet(x, y, r)
+    }
+
+    @JavascriptInterface
+    fun feedScreenClear() {
+        if (ctx is PetOverlayService) ctx.feedScreenClear()
     }
 
     @JavascriptInterface

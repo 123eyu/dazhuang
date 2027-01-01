@@ -10,15 +10,24 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.drawable.GradientDrawable
+import android.util.Base64
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,6 +35,10 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.TextView
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 class PetOverlayService : Service() {
@@ -411,6 +424,9 @@ class PetOverlayService : Service() {
         // onCreate 可能在创建 WebView / startForeground 阶段就失败（部分机型
         // WebView 被禁用/无悬浮窗权限），此时 web、wm 仍是未初始化的 lateinit，
         // 直接访问会抛 UninitializedPropertyAccessException，把"启动失败"变成闪退
+        feedGen++
+        if (::wm.isInitialized) clearFeedWindowsOnMain()
+        feedBitmaps.clear()
         if (::web.isInitialized) {
             if (::root.isInitialized) {
                 try {
@@ -440,6 +456,17 @@ class PetOverlayService : Service() {
         // 这里先按当前参数重新 apply 一次，随后前端会用新视口尺寸重新下发矩形。
         ui {
             applyParamsNow()
+            // 食物小窗按归一化落点随新屏幕尺寸重排（拖动中的不抢，判定中心前端低频补发）
+            val dm = resources.displayMetrics
+            for (w in feedWindows.values.toList()) {
+                if (w.dragging) continue
+                w.targetCx = w.item.normX * dm.widthPixels
+                w.targetCy = w.item.normY * dm.heightPixels
+                w.flightDone = true
+                w.place(w.targetCx, w.targetCy, w.item.sizeDp * density())
+                try { wm.updateViewLayout(w.view, w.params) } catch (_: Exception) {}
+            }
+            updateFeedHint()
             // 悬浮窗尺寸不随屏幕旋转变化，WebView 不会收到 resize，
             // 显式通知前端重新夹取坐标，避免旋转后人物卡在屏幕外
             try {
@@ -559,7 +586,7 @@ class PetOverlayService : Service() {
         }
     }
 
-    private fun installTouchRegionListener() {
+    private fun installTouchRegionListener(): Boolean {
         exemptHiddenApi()
         try {
             val vtoCls = Class.forName("android.view.ViewTreeObserver")
@@ -596,10 +623,413 @@ class PetOverlayService : Service() {
                 listenerCls.classLoader, arrayOf(listenerCls), listener)
             addM.invoke(root.viewTreeObserver, proxy)
             touchRegionApi = true
+            return true
         } catch (_: Throwable) {
             // 部分系统/机型屏蔽隐藏 API：退回整窗可触摸（不影响其他功能）
             touchRegionApi = false
+            return false
         }
+    }
+
+    // ---------- 喂食散落（feed5）：每件食物一个独立小悬浮窗，窗口即食物大小 ----------
+    // 食物外没有窗口、天然穿透到下层应用/桌宠，不依赖隐藏 API TouchableRegion
+    // （feed4 全屏食物层靠它穿透，实机 touchRegionApi 不可用仍回退画布内散落，已删除）。
+    // 桌宠自身透明区穿透仍走上面的命中掩膜，不受影响。
+    private class FeedItem(
+        val id: Int, var kind: String,
+        var normX: Float, var normY: Float, // 屏幕归一化中心（落点，拖动后更新）
+        var sizeDp: Float
+    )
+    private class FeedSpec(val item: FeedItem, val ageMs: Long)
+
+    private inner class FeedWindow(val item: FeedItem) {
+        lateinit var view: FeedItemView
+        lateinit var params: WindowManager.LayoutParams
+        var targetCx = 0f // 落点中心 px
+        var targetCy = 0f
+        var startCx = 0f // 喷出起点（身体中心）px
+        var startCy = 0f
+        var bornMs = 0L
+        var flightDone = true
+        var dragging = false
+        fun centerX(): Float = params.x + params.width / 2f
+        fun centerY(): Float = params.y + params.height / 2f
+        fun place(cx: Float, cy: Float, sizePx: Float) {
+            val s = maxOf(1, kotlin.math.round(sizePx).toInt())
+            params.width = s
+            params.height = s
+            params.x = kotlin.math.round(cx - s / 2f).toInt()
+            params.y = kotlin.math.round(cy - s / 2f).toInt()
+        }
+    }
+
+    private val feedWindows = LinkedHashMap<Int, FeedWindow>()
+    private val feedBitmaps = ConcurrentHashMap<String, Bitmap>()
+    private var feedPetX = 0f // dp
+    private var feedPetY = 0f
+    private var feedPetR = 0f
+    private var feedHintText = ""
+    private var feedHintView: TextView? = null
+    private var feedHintParams: WindowManager.LayoutParams? = null
+    private var draggingFeed: FeedWindow? = null
+    @Volatile private var feedGen = 0
+
+    private fun feedOverlayParams(w: Int, h: Int, touchable: Boolean = true) =
+        WindowManager.LayoutParams(
+            w, h,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+
+    private fun overPet(w: FeedWindow): Boolean {
+        if (feedPetR <= 0f) return false
+        val d = density()
+        return kotlin.math.hypot(w.centerX() - feedPetX * d, w.centerY() - feedPetY * d) <= feedPetR * d
+    }
+
+    private inner class FeedItemView(private val win: FeedWindow) : View(this@PetOverlayService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var downWinX = 0
+        private var downWinY = 0
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val bmp = feedBitmaps[win.item.kind]
+            if (bmp != null) {
+                canvas.drawBitmap(bmp, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), paint)
+            } else {
+                paint.color = 0xFFF2A541.toInt()
+                canvas.drawCircle(width / 2f, height / 2f, minOf(width, height) / 2f, paint)
+            }
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // 抓住即停喷出动画并恢复食物原大小，拖动直接移动本窗口
+                    win.dragging = true
+                    win.flightDone = true
+                    draggingFeed = win
+                    win.place(win.centerX(), win.centerY(), win.item.sizeDp * density())
+                    try { wm.updateViewLayout(this, win.params) } catch (_: Exception) {}
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    downWinX = win.params.x
+                    downWinY = win.params.y
+                    updateFeedHint()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!win.dragging) return false
+                    val dm = resources.displayMetrics
+                    val halfW = win.params.width / 2f
+                    val halfH = win.params.height / 2f
+                    win.params.x = kotlin.math.round(downWinX + ev.rawX - downRawX).toInt()
+                        .coerceIn(
+                            kotlin.math.round(0.02f * dm.widthPixels - halfW).toInt(),
+                            kotlin.math.round(0.98f * dm.widthPixels - halfW).toInt()
+                        )
+                    win.params.y = kotlin.math.round(downWinY + ev.rawY - downRawY).toInt()
+                        .coerceIn(
+                            kotlin.math.round(0.02f * dm.heightPixels - halfH).toInt(),
+                            kotlin.math.round(0.98f * dm.heightPixels - halfH).toInt()
+                        )
+                    try { wm.updateViewLayout(this, win.params) } catch (_: Exception) {}
+                    if (dm.widthPixels > 0) win.item.normX = win.centerX() / dm.widthPixels
+                    if (dm.heightPixels > 0) win.item.normY = win.centerY() / dm.heightPixels
+                    win.targetCx = win.centerX()
+                    win.targetCy = win.centerY()
+                    updateFeedHint()
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDragging = win.dragging
+                    win.dragging = false
+                    if (draggingFeed === win) {
+                        draggingFeed = null
+                        hideFeedHint()
+                    }
+                    if (wasDragging && ev.actionMasked == MotionEvent.ACTION_UP && overPet(win)) {
+                        // 喂到身体：先本地移除防重复触发，再回调前端结算计数/台词/清场
+                        removeFeedWindow(win)
+                        try {
+                            web.evaluateJavascript(
+                                "window.__petFeedDrop && window.__petFeedDrop(${win.item.id})", null)
+                        } catch (_: Exception) {}
+                    }
+                    // 没喂到：窗口停在松手处、其余不动，只有喂完/超时/关开关才清场
+                    if (draggingFeed != null) updateFeedHint()
+                    return wasDragging
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
+    }
+
+    /** 喷出动画：食物窗从身体中心飞到落点 0.45 秒 ease-out，与桌面/画布版同口径 */
+    private val feedFlightTick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val nowMs = System.currentTimeMillis()
+            var animating = false
+            for (w in feedWindows.values.toList()) {
+                if (w.flightDone || w.dragging) continue
+                val k = ((nowMs - w.bornMs) / 450f).coerceIn(0f, 1f)
+                val e = 1 - (1 - k) * (1 - k)
+                w.place(
+                    w.startCx + (w.targetCx - w.startCx) * e,
+                    w.startCy + (w.targetCy - w.startCy) * e,
+                    w.item.sizeDp * density() * (0.5f + 0.5f * e)
+                )
+                try { wm.updateViewLayout(w.view, w.params) } catch (_: Exception) {}
+                if (k >= 1f) w.flightDone = true else animating = true
+            }
+            if (animating) main.postDelayed(this, 16L)
+        }
+    }
+
+    /** 「爸爸喂我」提示小窗：只在拖着食物到身上时显示，本身不吃触摸 */
+    private fun updateFeedHint() {
+        val w = draggingFeed
+        if (w == null || feedHintText.isEmpty() || !overPet(w)) {
+            hideFeedHint()
+            return
+        }
+        val d = density()
+        val dm = resources.displayMetrics
+        val view = feedHintView ?: TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(
+                kotlin.math.round(14 * d).toInt(), kotlin.math.round(7 * d).toInt(),
+                kotlin.math.round(14 * d).toInt(), kotlin.math.round(7 * d).toInt()
+            )
+            background = GradientDrawable().apply {
+                cornerRadius = 999f
+                setColor(0xE63A2C22.toInt())
+            }
+        }.also { feedHintView = it }
+        if (view.text.toString() != feedHintText) view.text = feedHintText
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val hw = maxOf(1, view.measuredWidth)
+        val hh = maxOf(1, view.measuredHeight)
+        val margin = kotlin.math.round(4 * d).toInt()
+        val params = feedHintParams ?: feedOverlayParams(hw, hh, touchable = false)
+            .also { feedHintParams = it }
+        params.width = hw
+        params.height = hh
+        params.x = kotlin.math.round(feedPetX * d - hw / 2f).toInt()
+            .coerceIn(margin, maxOf(margin, dm.widthPixels - hw - margin))
+        params.y = kotlin.math.round(feedPetY * d - feedPetR * d - hh - 8 * d).toInt()
+            .coerceAtLeast(margin)
+        try {
+            if (view.parent == null) wm.addView(view, params) else wm.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            Log.w("DaZhuangFeed", "hint window failed: ${e.message}")
+            hideFeedHint()
+        }
+    }
+
+    private fun hideFeedHint() {
+        val view = feedHintView ?: return
+        if (view.parent != null) {
+            try { wm.removeView(view) } catch (_: Exception) {}
+        }
+    }
+
+    private fun removeFeedWindow(w: FeedWindow) {
+        feedWindows.remove(w.item.id)
+        if (draggingFeed === w) {
+            draggingFeed = null
+            hideFeedHint()
+        }
+        try { wm.removeView(w.view) } catch (_: Exception) {}
+    }
+
+    private fun clearFeedWindowsOnMain() {
+        main.removeCallbacks(feedFlightTick)
+        for (w in feedWindows.values.toList()) {
+            try { wm.removeView(w.view) } catch (_: Exception) {}
+        }
+        feedWindows.clear()
+        draggingFeed = null
+        hideFeedHint()
+    }
+
+    private fun feedFail(reason: String): Boolean {
+        lastFeedError = reason
+        Log.w("DaZhuangFeed", "feedScreenShow unavailable: $reason")
+        return false
+    }
+
+    /** 前端下发一局食物（JSON）：每件食物建/更新独立小窗。
+     *  仅服务未运行/无悬浮窗权限/数据无效/建窗失败等确不可用时返回 false，前端退回画布；
+     *  原因记 lastFeedError + 日志。不再因 TouchableRegion 隐藏 API 不可用回退。 */
+    fun feedScreenShow(json: String): Boolean {
+        if (!running) return feedFail("not-running")
+        if (!Settings.canDrawOverlays(this)) return feedFail("no-overlay-permission")
+        val obj = try { JSONObject(json) } catch (e: Exception) {
+            return feedFail("bad-json: ${e.message}")
+        }
+        val arr = obj.optJSONArray("items") ?: return feedFail("no-items")
+        if (arr.length() == 0) {
+            feedScreenClear()
+            lastFeedError = null
+            return true
+        }
+        val pet = obj.optJSONObject("pet")
+        val petX = pet?.optDouble("x", 0.0)?.toFloat() ?: feedPetX
+        val petY = pet?.optDouble("y", 0.0)?.toFloat() ?: feedPetY
+        val petR = pet?.optDouble("r", 0.0)?.toFloat() ?: feedPetR
+        val hint = obj.optString("hint", "")
+        val images = obj.optJSONObject("images")
+        if (images != null) {
+            val keys = images.keys()
+            while (keys.hasNext()) {
+                val kind = keys.next()
+                val b64 = images.optString(kind, "").substringAfter("base64,", "")
+                if (b64.isEmpty()) continue
+                try {
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        ?.let { feedBitmaps[kind] = it }
+                } catch (_: Exception) {}
+            }
+        }
+        val specs = ArrayList<FeedSpec>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            specs.add(
+                FeedSpec(
+                    FeedItem(
+                        o.optInt("id", i), o.optString("kind", ""),
+                        o.optDouble("x", 0.5).toFloat().coerceIn(0.02f, 0.98f),
+                        o.optDouble("y", 0.5).toFloat().coerceIn(0.02f, 0.98f),
+                        o.optDouble("size", 64.0).toFloat().coerceIn(40f, 96f)
+                    ),
+                    // age 是食物已存在秒数（前端 performance 时钟），换算毫秒做喷出动画
+                    (o.optDouble("age", 1.0) * 1000).toLong().coerceIn(0, 450)
+                )
+            )
+        }
+        if (specs.isEmpty()) return feedFail("no-items")
+        val gen = ++feedGen
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return applyFeedShowOnMain(specs, petX, petY, petR, hint)
+        }
+        // 桥线程同步等主线程建窗结果：建不成如实返回 false 让前端退回画布，
+        // 不像 feed4 异步 addView 失败也报成功、食物凭空消失。超时则作废本次并清窗防双份。
+        var ok = false
+        val latch = CountDownLatch(1)
+        main.post {
+            try {
+                ok = if (gen == feedGen && running) {
+                    applyFeedShowOnMain(specs, petX, petY, petR, hint)
+                } else {
+                    feedFail("superseded")
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(1000L, TimeUnit.MILLISECONDS)) {
+            feedGen++
+            main.post { clearFeedWindowsOnMain() }
+            return feedFail("show-timeout")
+        }
+        return ok
+    }
+
+    /** 主线程建/更新食物窗：已存在的 id 保位置（拖过的不被重发打回原点），新 id 喷出，
+     *  不在名单里的移除（已喂掉的）。任一建窗失败整局清掉并返回 false，前端退回画布不双份。 */
+    private fun applyFeedShowOnMain(
+        specs: List<FeedSpec>, petX: Float, petY: Float, petR: Float, hint: String
+    ): Boolean {
+        feedPetX = petX
+        feedPetY = petY
+        feedPetR = petR
+        feedHintText = hint
+        val dm = resources.displayMetrics
+        val d = density()
+        val keepIds = specs.mapTo(HashSet()) { it.item.id }
+        for (w in feedWindows.values.toList()) {
+            if (w.item.id !in keepIds) removeFeedWindow(w)
+        }
+        val nowMs = System.currentTimeMillis()
+        try {
+            for (spec in specs) {
+                val existing = feedWindows[spec.item.id]
+                if (existing != null) {
+                    existing.item.kind = spec.item.kind
+                    existing.item.sizeDp = spec.item.sizeDp
+                    if (existing.flightDone || existing.dragging) {
+                        // 保当前位置，只按新大小重定窗口
+                        existing.targetCx = existing.centerX()
+                        existing.targetCy = existing.centerY()
+                        existing.place(
+                            existing.centerX(), existing.centerY(),
+                            existing.item.sizeDp * d
+                        )
+                        wm.updateViewLayout(existing.view, existing.params)
+                    }
+                    existing.view.invalidate()
+                } else {
+                    val w = FeedWindow(spec.item)
+                    w.targetCx = spec.item.normX * dm.widthPixels
+                    w.targetCy = spec.item.normY * dm.heightPixels
+                    w.startCx = feedPetX * d
+                    w.startCy = feedPetY * d
+                    w.bornMs = nowMs - spec.ageMs
+                    w.flightDone = spec.ageMs >= 450L
+                    w.view = FeedItemView(w)
+                    w.params = feedOverlayParams(1, 1)
+                    val k = (spec.ageMs / 450f).coerceIn(0f, 1f)
+                    val e = 1 - (1 - k) * (1 - k)
+                    w.place(
+                        w.startCx + (w.targetCx - w.startCx) * e,
+                        w.startCy + (w.targetCy - w.startCy) * e,
+                        w.item.sizeDp * d * (0.5f + 0.5f * e)
+                    )
+                    wm.addView(w.view, w.params)
+                    feedWindows[w.item.id] = w
+                }
+            }
+        } catch (e: Exception) {
+            clearFeedWindowsOnMain()
+            return feedFail("addView: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        lastFeedError = null
+        if (feedWindows.values.any { !it.flightDone && !it.dragging }) {
+            main.removeCallbacks(feedFlightTick)
+            main.post(feedFlightTick)
+        }
+        updateFeedHint()
+        return true
+    }
+
+    /** 桌宠移动/旋转后更新喂食判定中心（dp，低频）；拖动中提示跟随 */
+    fun feedScreenPet(x: Int, y: Int, r: Int) {
+        feedPetX = x.toFloat()
+        feedPetY = y.toFloat()
+        feedPetR = r.toFloat()
+        if (draggingFeed != null) main.post { updateFeedHint() }
+    }
+
+    /** 清场：移除全部食物窗与提示窗，桌宠原悬浮窗全程未动、天然恢复 */
+    fun feedScreenClear() {
+        feedGen++
+        ui { clearFeedWindowsOnMain() }
     }
 
     /** 前端下发静态裁切矩形（相对画布左上角，逻辑 dp）：窗口收缩到该区域，透明留白不挡点击。
@@ -692,6 +1122,11 @@ class PetOverlayService : Service() {
 
         @Volatile
         var running = false
+            private set
+
+        /** feedScreenShow 最近一次不可用原因（成功清 null），供诊断回退画布的原因 */
+        @Volatile
+        var lastFeedError: String? = null
             private set
 
         @Volatile private var rawTouchX = Float.NaN

@@ -14,16 +14,23 @@ pub fn is_native_menu_class(cls: &str) -> bool {
     cls == "#32768"
 }
 
+/// 托盘溢出区浮层（点 ^ 展开）：桌宠让位，但圆环层须抬回任务栏之上。
+pub fn is_tray_overflow_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "TopLevelWindowForOverflowXamlIsland" // Win11 托盘溢出
+            | "NotifyIconOverflowWindow"
+    )
+}
+
 /// 开始菜单/搜索、托盘溢出等 shell 浮层（不含任务栏本体与预览）。
 fn is_shell_popup_class(cls: &str) -> bool {
     matches!(
         cls,
         "Windows.UI.Core.CoreWindow" // 开始菜单/搜索（Win10/Win11）
             | "XamlExplorerHostIslandWindow" // Win11 开始菜单/搜索浮层
-            | "TopLevelWindowForOverflowXamlIsland" // Win11 托盘溢出
             | "Xaml_WindowedPopupClass"
-            | "NotifyIconOverflowWindow"
-    )
+    ) || is_tray_overflow_class(cls)
 }
 
 /// 任务栏预览缩略图类（只让预览本身，不连任务栏本体一起让）。

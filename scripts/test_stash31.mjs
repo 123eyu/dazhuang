@@ -74,6 +74,6 @@ ok(win.includes('reassert_pet_layers();\n    });') || win.includes('pin 关也�
   ok(win.includes('"ctrl-tap"') && win.includes('set_findme_enabled'), 'Rust只报Ctrl阶段');
   const panel = read('src/js/panel/page_interact.js');
   ok(panel.includes('双击 Ctrl 找我') && panel.includes('findme-gap'), '面板开关+间隔可配');
-  ok(panel.includes("DESKTOP_ONLY_SWITCHES = ['shot', 'findme']"), '安卓隐藏findme');
+  ok(panel.includes("DESKTOP_ONLY_SWITCHES = ['shot', 'findme', 'catch']"), '安卓隐藏findme');
 }
 console.log(`test_stash31 ok (${count()})`);

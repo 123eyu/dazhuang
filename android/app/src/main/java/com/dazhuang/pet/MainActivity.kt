@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private var web: WebView? = null
     private var bridgeRef: PetBridge? = null
     private var pendingZipCbId: String? = null
+    private val fileChooser = PetFileChooser(this)
     private var lastSizePushAt = 0L
     private var tab = 0
     private val tabIcons = mutableListOf<ImageView>()
@@ -266,6 +267,7 @@ class MainActivity : Activity() {
         bridgeRef = bridge
         w.addJavascriptInterface(bridge, "PetBridge")
         w.webViewClient = petAssetWebViewClient(this)
+        fileChooser.install(w)
         contentHost.addView(w, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         w.loadUrl("https://appassets.androidplatform.net/assets/pet/panel.html?page=look")
@@ -280,6 +282,7 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (fileChooser.onActivityResult(requestCode, resultCode, data)) return
         if (requestCode == REQ_PICK_ZIP) {
             val cbId = pendingZipCbId ?: return
             pendingZipCbId = null
@@ -306,6 +309,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        fileChooser.cancel()
         bridgeRef = null
         val w = web
         web = null

@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::zorder_logic::{
     is_fullscreen_style, is_native_menu_class, is_shell_class, is_taskbar_or_preview_class,
-    is_taskbar_preview_class, is_z_exempt_class, is_z_overlay_exempt_class, is_z_yield_class,
+    is_taskbar_preview_class, is_tray_overflow_class, is_z_exempt_class, is_z_overlay_exempt_class, is_z_yield_class,
     is_z_yield_overlay_class,
 };
 
@@ -1280,6 +1280,7 @@ fn sync_window_topmost(hwnd: isize) {
             // 只剩系统 TOPMOST 浮层在上时才算已居首可跳过
             if unsafe { IsWindowVisible(next) } != 0
                 && (ours(next)
+                    || is_taskbar_or_preview_class(&class_of(next))
                     || (unsafe { GetWindowLongW(next, GWL_EXSTYLE) } & WS_EX_TOPMOST) == 0) {
                 clear = false;
                 return false;
@@ -1845,6 +1846,7 @@ pub fn ensure_above_taskbar(pet_hwnd: isize, guard: bool) {
     // 扫上方：普通遮挡 / 让位浮层（菜单/开始菜单，不含预览）/ 最低预览
     let mut obscured = false;
     let mut menu_above = false;
+    let mut tray_above = false;
     let mut preview_hwnd = 0isize;
     scan_above(pet_hwnd, 256, |cur| {
         if unsafe { IsWindowVisible(cur) } != 0 && !ours(cur) && !is_cloaked(cur)
@@ -1861,6 +1863,9 @@ pub fn ensure_above_taskbar(pet_hwnd: isize, guard: bool) {
                     }
                 } else if is_z_yield_overlay_class(&cls) {
                     menu_above = true;
+                    if is_tray_overflow_class(&cls) {
+                        tray_above = true;
+                    }
                 } else if !is_z_exempt_class(&cls)
                     && !is_taskbar_or_preview_class(&cls)
                 {
@@ -1883,6 +1888,11 @@ pub fn ensure_above_taskbar(pet_hwnd: isize, guard: bool) {
         return;
     }
     if menu_above {
+        // 托盘溢出展开瞬间任务栏重抬会盖住圆环层（fx）：桌宠仍让位，
+        // 只把可见的圆环/飞袜层抬回任务栏之上。开始菜单/原生菜单不走此路。
+        if tray_above {
+            relift_pet_overlays();
+        }
         return;
     }
     if obscured || behind_taskbar || (!has_topmost && guard && intersects) {
