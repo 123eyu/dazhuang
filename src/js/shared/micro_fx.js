@@ -35,12 +35,12 @@ export const MICRO_MODE_LABELS = {
 // 触发方式：常开或某状态/事件期间才显示。事件类由引擎 noteFxEvent 记截止时刻，
 // 状态类（拖拽/提醒/犯困/听歌/打字）由 pet 主循环同步到 engine.fxState。
 export const FX_TRIGGERS = ['always', 'pet', 'poke', 'press', 'warn', 'cry', 'body',
-  'click', 'land', 'drag', 'remind', 'doze', 'music', 'typing', 'shot', 'power', 'unplug', 'lowbatt', 'findme'];
+  'click', 'land', 'drag', 'remind', 'doze', 'music', 'typing', 'shot', 'power', 'unplug', 'lowbatt', 'findme', 'feed', 'feedwin', 'feedlose', 'catch', 'grab', 'throw', 'hover'];
 export const FX_TRIGGER_LABELS = {
   always: '常开（一直显示）', pet: '摸头时', poke: '戳头时', press: '按压时',
   warn: '连戳警告时', cry: '哭时', body: '戳身体时', click: '点击时',
   land: '落地时', drag: '拖拽时', remind: '提醒时', doze: '犯困时',
-  music: '听歌时', typing: '打字时', shot: '截图时', power: '接通电源时', unplug: '拔掉电源时', lowbatt: '电量低时', findme: '双击Ctrl找我时',
+  music: '听歌时', typing: '打字时', shot: '截图时', power: '接通电源时', unplug: '拔掉电源时', lowbatt: '电量低时', findme: '双击Ctrl找我时', feed: '喂食喷洒时', feedwin: '喂食成功时', feedlose: '喂食超时时', catch: '拖图接住时', grab: '抓起时', throw: '抛飞时', hover: '悬停时',
 };
 // 新建选区默认触发（老包无 trigger 字段不走这里，按 legacy 现行为，见 fxRegionActive）
 export const FX_DEFAULT_TRIGGER = {

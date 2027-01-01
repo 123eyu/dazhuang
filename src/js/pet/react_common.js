@@ -1,7 +1,7 @@
 // 头部互动（interact）与事件互动（reactions）共用助手单源（stash32）：
 // 两处曾各写一份同名 cfg/flags/计数/台词，口径靠人记同步。
 import { engine, S, now, IS_MAIN } from './state.js';
-import { normalizeInteractConfig, pickInteractLine } from '../shared/interact_logic.js';
+import { normalizeInteractConfig, pickInteractLine, resolveInteractSlot } from '../shared/interact_logic.js';
 
 /** 当前生效互动配置（每次读 S.cfg，面板改完保存即时生效不用重启）。 */
 export function interactCfg() {
@@ -36,6 +36,30 @@ export function sayInteract(cat, dur, nx, ny, t = now()) {
   if (!cfg.bubble) return;
   const text = pickInteractLine(cfg.lines, S.charSpec && S.charSpec.interactLines, cat);
   if (text) engine.sayBubble(text, dur, nx, ny, t);
+}
+
+/**
+ * 事件互动统一入口（feed4 补齐）：抓起/抛飞/落地/拖图接住/打字/听歌/悬停/犯困/提醒
+ * 与既有事件同口径——总开关+分项开关门控、台词可自定义多行随机（清空不弹）、
+ * 特效触发、统计、动作映射（slot 指定绑定槽，未绑只说话不切动作）。
+ * 只在事件跃迁瞬间调用，持续状态不重复触发由调用方保证。
+ */
+export function eventInteract(cat, t = now(), { fx = cat, stat = '', slot = '', dur = 2.2 } = {}) {
+  if (!IS_MAIN || !S.cfg) return false;
+  const cfg = interactCfg();
+  if (!cfg.enabled || cfg[cat] === 0) return false;
+  if (stat) bumpStat(stat);
+  sayInteract(cat, dur, 0.5, 0.25, t);
+  if (fx) engine.noteFxEvent(fx, dur, t);
+  if (slot) {
+    const act = resolveInteractSlot(
+      { [slot]: cfg.actions[slot], ...(S.charSpec && S.charSpec.bindings) },
+      id => engine.hasAction(id), slot);
+    if (act && engine.act !== act && !S.dragging && !S.remind && !S.phys) {
+      engine.setAction(act, t, { dwell: 3 });
+    }
+  }
+  return true;
 }
 
 /** 硬状态 busy（重载/拖拽/抛飞/提醒/演出/预览）：主循环守护与 react

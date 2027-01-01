@@ -40,7 +40,7 @@ function vaultBody() {
   }
   if (!vaultItems.length) return '<div class="empty">密码本是空的<br>到管理页添加条目</div>';
   return vaultItems.map(it => `
-    <div class="item" data-vid="${esc(it.id)}">
+    <div class="item vault" data-vid="${esc(it.id)}">
       <div class="body">
         <div class="text">${esc(it.name || '(未命名)')}</div>
         <div class="meta">${esc(it.account || '')} · 密码 ${'•'.repeat(Math.min(it.pw_len || 0, 16))}</div>
